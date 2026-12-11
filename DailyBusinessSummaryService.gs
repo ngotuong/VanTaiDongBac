@@ -30,7 +30,8 @@ var DailyBusinessSummaryService = (function () {
     var revenue = 0;
     var matchedRows = 0;
 
-    values.forEach(function (row) {
+    var qualityIssueRow = 0;
+    values.forEach(function (row, index) {
       var date = parseDate_(row[columns.date]);
       if (!date || context.formatDate(date, 'yyyy-MM-dd') !== dateKey) return;
       matchedRows += 1;
@@ -38,22 +39,57 @@ var DailyBusinessSummaryService = (function () {
       var project = clean_(row[columns.project]);
       if (vehicle) vehicles[vehicle] = true;
       if (project) projects[project] = true;
-      [columns.trips, columns.volume, columns.revenue].forEach(function (column) {
-        if (typeof row[column] !== 'number' || !isFinite(row[column])) throw new Error('XL_VanChuyen có số liệu không hợp lệ; không xuất bản tổng hợp ngày.');
+      if (qualityIssueRow) return;
+      var hasInvalidNumber = [columns.trips, columns.volume, columns.revenue].some(function (column) {
+        return typeof row[column] !== 'number' || !isFinite(row[column]);
       });
+      if (hasInvalidNumber) { qualityIssueRow = startRow + index; return; }
       trips += row[columns.trips];
       volume += row[columns.volume];
       revenue += row[columns.revenue];
     });
 
+    var syncedAt = context.nowISOString();
+    var displayDate = context.formatDate(summaryDate, 'dd/MM/yyyy');
+
+    // A row for the summary date is missing/invalid trip, volume or revenue
+    // data. Previously this threw, which the notification pipeline's shared
+    // retry cursor treated as a transient technical failure: it blocked trip
+    // and operational notifications (earlier, already-successful steps) from
+    // ever reaching dispatch, and retried forever since a bad historical row
+    // never resolves on its own. Fail this one branch closed instead of the
+    // whole pipeline: do not publish a financial digest built from
+    // incomplete data, but let the other independent notification branches
+    // proceed and dispatch normally.
+    if (qualityIssueRow) {
+      var unavailablePayload = {
+        ok: true,
+        available: false,
+        qualityReason: 'XL_VanChuyen dòng ' + qualityIssueRow + ' thiếu hoặc sai số liệu (Số chuyến/Khối lượng/Doanh thu).',
+        offendingRow: qualityIssueRow,
+        date: dateKey,
+        displayDate: displayDate,
+        syncedAt: syncedAt
+      };
+      context.upsertRows(CACHE_TABLE, [{
+        sheet_name: context.year + ':' + SOURCE_SHEET,
+        filter_key: CACHE_FILTER_KEY,
+        payload: unavailablePayload,
+        synced_at: syncedAt
+      }], 'sheet_name,filter_key');
+      context.writeSyncStatus('daily_business_summary', 'transport', 'ok',
+        'Daily business summary unavailable: row ' + qualityIssueRow + ' has invalid data.', syncedAt);
+      return unavailablePayload;
+    }
+
     var fuel = dailyFuelExpense_(spreadsheet, dateKey, context);
     var salary = dailyDriverLaborExpense_(spreadsheet, dateKey, context, trips);
 
-    var syncedAt = context.nowISOString();
     var payload = {
       ok: true,
+      available: true,
       date: dateKey,
-      displayDate: context.formatDate(summaryDate, 'dd/MM/yyyy'),
+      displayDate: displayDate,
       trips: trips,
       volume: volume,
       revenue: revenue,

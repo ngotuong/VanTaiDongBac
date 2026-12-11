@@ -322,7 +322,10 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
   const [tab, setTab] = useState<CashflowTab>('overview');
   const [overview, setOverview] = useState(initialData.overview);
   const [transactions, setTransactions] = useState(initialData.transactions);
-  const [debtTransactions, setDebtTransactions] = useState(initialData.transactions);
+  // Start empty (not initialData.transactions, which is the all-transactions
+  // surface) so no debtSummary-less mismatched totals are computed and shown
+  // before the dedicated debt-mode fetch below resolves.
+  const [debtTransactions, setDebtTransactions] = useState<FundTransactions>({ transactions: [] });
   const [loans, setLoans] = useState(initialData.loans);
   const options = initialData.options;
   const [settingsEdit, setSettingsEdit] = useState<FundSettings>(initialData.options.settings || { cashOpening: 0, bankOpening: 0, dataStartDate: '', loanStartDate: '' });
@@ -561,6 +564,7 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
     setTab(value);
     setTxPage(1);
     if (value === 'catalog' && canWrite && !(catalog.rows || []).length) void refresh(value);
+    if (value === 'debts' && !(debtTransactions.transactions || []).length) void refresh(value, false, false, 1);
   };
   const loadSharedRange = async (range: { start: string; end: string }, force = false, cacheMonth = '') => {
     const requestVersion = ++sharedRangeRequestRef.current;

@@ -169,8 +169,13 @@ var SheetService = (function () {
     var ss = getSpreadsheet_();
     // skipInvalidation prevents repeated global cache eviction inside a batch; it must
     // never turn a force refresh back into a cached report-table read.
-    var reportTables = readReportTables_(ss, forceRefresh, requestOptions);
     var dataVersion = clean_(requestOptions.dataVersion) || getReportDataVersion_();
+    var publicationReadToken = null;
+    if (!requestOptions.suppressSupabaseWrite) {
+      try { publicationReadToken = SupabaseReportCacheRepository.beginRead(APP_CONFIG.spreadsheetId, dataVersion); }
+      catch (reservationError) { console.log('supabase_report_read_reservation_failed: cache publication deferred.'); }
+    }
+    var reportTables = readReportTables_(ss, forceRefresh, requestOptions);
     var bundle = {
       updatedAt: Utilities.formatDate(new Date(), APP_CONFIG.timezone, 'dd/MM/yyyy HH:mm'),
       overview: readOverviewReport_(ss, month, dataVersion, requestOptions),
@@ -181,7 +186,7 @@ var SheetService = (function () {
       links: reportLinks_(ss)
     };
     if (!requestOptions.suppressRuntimeCacheWrite) putChunkedCache_(cacheKey, bundle, REPORT_TTL_SECONDS);
-    if (!requestOptions.suppressSupabaseWrite) writeReportBundleToSupabase_(month, bundle, dataVersion);
+    if (publicationReadToken) writeReportBundleToSupabase_(month, bundle, dataVersion, publicationReadToken);
     return bundle;
   }
 
@@ -446,8 +451,25 @@ var SheetService = (function () {
   }
 
   function bumpReportDataVersion_() {
-    PropertiesService.getScriptProperties().setProperty(reportDataVersionPropertyKey_(), String(new Date().getTime()));
+    // Source edits and explicit invalidation share a short metadata-only lock.
+    // UserLock is separate from the long ScriptLock used by report computation.
+    var lock = LockService.getUserLock();
+    if (!lock.tryLock(1000)) {
+      var busy = new Error('REPORT_SOURCE_VERSION_LOCK_BUSY');
+      busy.refreshDeferred = true;
+      throw busy;
+    }
+    try {
+      var props = PropertiesService.getScriptProperties();
+      var key = reportDataVersionPropertyKey_();
+      var current = Number(getReportDataVersion_());
+      var next = String(Math.max(new Date().getTime(), isFinite(current) ? current + 1 : 0));
+      props.setProperty(key, next);
+      return next;
+    } finally { lock.releaseLock(); }
   }
+
+  function markReportSourceChanged() { return bumpReportDataVersion_(); }
 
   function reportDataVersionPropertyKey_() {
     var year = clean_(APP_CONFIG && APP_CONFIG.year);
@@ -477,7 +499,7 @@ var SheetService = (function () {
     return {};
   }
 
-  function writeReportBundleToSupabase_(month, bundle, dataVersion) {
+  function writeReportBundleToSupabase_(month, bundle, dataVersion, readToken) {
     try {
       var resolvedMonth = resolveReportMonth_(bundle && bundle.overview && bundle.overview.months, month);
       var reportMonth = month === 'Tất cả' ? 'Tất cả' : (resolvedMonth || clean_(month) || 'latest');
@@ -488,12 +510,16 @@ var SheetService = (function () {
             ((explanationResult && explanationResult.error) || 'Không có kết quả đồng bộ.'));
         }
       }
+      if (String(getReportDataVersion_()) !== String(dataVersion)) {
+        throw new Error('REPORT_SOURCE_VERSION_CHANGED: nguồn đổi trong lúc dựng báo cáo.');
+      }
       SupabaseReportCacheRepository.upsertBundle({
         spreadsheetId: APP_CONFIG.spreadsheetId,
         reportMonth: reportMonth,
         bundle: bundle,
         cacheVersion: CACHE_VERSION,
         dataVersion: dataVersion,
+        readToken: readToken,
         syncedAt: new Date().toISOString()
       });
     } catch (err) {
@@ -1105,6 +1131,7 @@ var SheetService = (function () {
     getReportBundle: getReportBundle,
     beginReportRefreshBatch: beginReportRefreshBatch,
     getReportDataVersion: getReportDataVersion,
+    markReportSourceChanged: markReportSourceChanged,
     getReportCacheVersion: getReportCacheVersion,
     invalidateCaches: invalidateCaches,
     cleanupOverviewTempSheets: cleanupOverviewTempSheets,

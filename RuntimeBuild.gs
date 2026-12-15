@@ -1,2 +1,2 @@
-/** Immutable semantic stamp for runtime evidence; change for each rollout candidate. */
-var RUNTIME_BUILD_STAMP = 'payroll-inheritance-explanation-20261114-v1';
+/** P2 producer dispatch QA candidate. */
+var RUNTIME_BUILD_STAMP = 'sync2-producer-dispatch-459-p2-v1';

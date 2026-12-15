@@ -40,22 +40,22 @@ var SyncGenerationForegroundDispatcher = (function () {
     } catch (error) {
       try {
         var recovered = context.repository.findByEventKey(claimed.event_key);
-        if (recovered && recovered.status === 'published') {
-          return { ok: true, eventKey: claimed.event_key, status: 'published', recovered: true, row: recovered };
+        if (recovered && ['published', 'superseded'].indexOf(recovered.status) >= 0) {
+          return { ok: true, eventKey: claimed.event_key, status: recovered.status, recovered: true, row: recovered };
         }
       } catch (ignored) {}
       outcome = {
         action: 'retry',
-        errorClass: 'shadow_runtime_error',
+        errorClass: error && error.publicationDeferred ? 'publication_maintenance' : 'shadow_runtime_error',
         retryAfterSeconds: RETRY_DELAY_SECONDS,
-        shadowResult: 'runtime_error'
+        shadowResult: error && error.publicationDeferred ? 'publication_deferred' : 'runtime_error'
       };
     }
-    if (outcome.action === 'published') {
+    if (outcome.action === 'published' || outcome.action === 'superseded') {
       return {
         ok: true,
         eventKey: claimed.event_key,
-        status: 'published',
+        status: outcome.action,
         publication: outcome.publication || null
       };
     }

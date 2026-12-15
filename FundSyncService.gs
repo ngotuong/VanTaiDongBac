@@ -133,6 +133,7 @@ var FundSyncService = (function () {
     var payload = context.getFundTransactions(safeYear, normalized);
     var syncedAt = context.nowISOString();
     if (normalized.month && payload && payload.completeCapture === true && payload.cacheVersion) {
+      if (payload.selectedMonth && normalizeFundMonthKey(payload.selectedMonth, context.clean) !== normalized.month) throw new Error('Fund transaction capture month mismatch.');
       var transactions = Array.isArray(payload.transactions) ? payload.transactions : [];
       var pageCount = Math.max(1, Math.ceil(transactions.length / FUND_TRANSACTION_CACHE_PAGE_SIZE));
       var pageRows = [];
@@ -154,6 +155,7 @@ var FundSyncService = (function () {
       }
       var manifest = {};
       Object.keys(payload).forEach(function (key) { if (key !== 'transactions' && key !== 'completeCapture') manifest[key] = payload[key]; });
+      manifest.selectedMonth = normalized.month;
       manifest.transactions = transactions.slice(0, FUND_TRANSACTION_CACHE_PAGE_SIZE);
       manifest.totalRows = transactions.length;
       manifest.displayedRows = manifest.transactions.length;

@@ -168,6 +168,10 @@ var SupabaseHttpClient = (function () {
     var code = response.getResponseCode();
     if (code < 200 || code >= 300) {
       var error = new Error(errorPrefix + ' (' + code + '): ' + response.getContentText());
+      if (code === 423 && /REPORT_PUBLICATION_(PAUSED|EPOCH_CHANGED)/.test(response.getContentText())) {
+        error.publicationDeferred = true;
+        error.refreshDeferred = true;
+      }
       if (isTransientStatus_(code)) deferred_(error, getCooldown());
       throw error;
     }

@@ -351,6 +351,21 @@ var SupabaseService = (function () {
         recordSyncTimeline_('claimed', pendingWork.key.indexOf('fund') === 0 ? 'fund' : 'transport', pendingWork.item,
           { stage: 'queue:' + pendingWork.key }, new Date().toISOString());
       }
+      // A continuously due priority generation used to return from its native
+      // stage on every tick, so the five-minute notification pipeline never
+      // reached housekeeping. Claim the priority work first, checkpoint that
+      // exact lease without delay, then spend this reserved turn on overdue
+      // notifications. The same queue item resumes on the next minute tick.
+      if (pendingWork.due && priorityPending && (!background || !background.checked) &&
+          isNotificationPipelineDue_(props, nowMillis)) {
+        var yieldedContext = refreshQueueContextForKey_(pendingWork.key);
+        ManualReportRefreshQueueService.saveProgress(pendingWork.item, yieldedContext, 0);
+        var notificationTurn = runRealtimeHousekeeping_(props, nowMillis, tickStartedAt + 60000);
+        if (notificationTurn && notificationTurn.checked) {
+          notificationTurn.deferredPriorityWork = pendingWork.key;
+          return notificationTurn;
+        }
+      }
       var pendingClaim = pendingWork.claims.transport || pendingSnapshotClaim_(transportSnapshot);
       var pendingFundClaim = pendingWork.claims.fund || pendingSnapshotClaim_(fundSnapshot);
       var priorityWaitMs = priorityPendingWaitMs_(pendingWork.claims, transportSnapshot, fundSnapshot);
@@ -382,10 +397,7 @@ var SupabaseService = (function () {
       var primaryBudget = Math.min(45000, 60000 - (new Date().getTime() - tickStartedAt));
       if (primaryBudget < REALTIME_STAGE_START_MIN_BUDGET_MS && pendingWork.due) {
         // The coordinator already claimed the item: yield without executing it.
-        var yieldedContext = pendingWork.key === 'fund' ? fundRefreshQueueContext_()
-          : pendingWork.key === 'fund-background' ? backgroundFundRefreshQueueContext_()
-          : pendingWork.key === 'transport-background' ? backgroundReportRefreshQueueContext_()
-          : manualReportRefreshQueueContext_();
+        var yieldedContext = refreshQueueContextForKey_(pendingWork.key);
         ManualReportRefreshQueueService.saveProgress(pendingWork.item, yieldedContext, 0);
         return { ok: true, mode: 'tick', skipped: true, reason: 'Tick yielded before refresh stage without safe runway.' };
       }
@@ -430,6 +442,13 @@ var SupabaseService = (function () {
   function pendingSnapshotClaim_(snapshot) {
     if (!snapshot) return { due: false, pending: false };
     return { due: false, pending: true, waitMs: Number(snapshot.waitMs || 0), item: snapshot };
+  }
+
+  function refreshQueueContextForKey_(key) {
+    return key === 'fund' ? fundRefreshQueueContext_()
+      : key === 'fund-background' ? backgroundFundRefreshQueueContext_()
+      : key === 'transport-background' ? backgroundReportRefreshQueueContext_()
+      : manualReportRefreshQueueContext_();
   }
 
   function priorityPendingWaitMs_(claims, transportSnapshot, fundSnapshot) {
@@ -555,6 +574,10 @@ var SupabaseService = (function () {
       freshnessService.acknowledge(dirtySnapshot, tripResult, freshnessContext);
     }
     return result;
+  }
+
+  function isNotificationPipelineDue_(props, nowMillis) {
+    return Number(props.getProperty(yearPropertyKey_(TRIP_NOTIFICATION_NEXT_AT_PROP)) || 0) <= nowMillis;
   }
 
   function tripNotificationFreshnessContext_(props) {
@@ -1024,7 +1047,7 @@ var SupabaseService = (function () {
     }
     var workerContext = {
       nowMillis: context.nowMillis,
-      planVersion: 4,
+      planVersion: 5,
       currentMonth: Utilities.formatDate(new Date(), APP_CONFIG.timezone, 'yyyy-MM'),
       maxStages: 8,
       minStageStartBudgetMs: REALTIME_STAGE_START_MIN_BUDGET_MS,
@@ -1154,7 +1177,7 @@ var SupabaseService = (function () {
       return tasks;
     }
     return TransportRefreshWorker.run(pending, {
-      step: 'fundPending', planVersion: 3, nowMillis: context.nowMillis, maxStages: 8,
+      step: 'fundPending', planVersion: 7, nowMillis: context.nowMillis, maxStages: 8,
       minStageStartBudgetMs: REALTIME_STAGE_START_MIN_BUDGET_MS,
       turnBudgetMs: budgetMs || 45000, deadlineMillis: deadlineMillis,
       shouldYieldAfterStage: function (result) {
@@ -1168,9 +1191,9 @@ var SupabaseService = (function () {
       acknowledge: function (item) { return ManualReportRefreshQueueService.acknowledge(item, context); },
       requeue: function (item) { return ManualReportRefreshQueueService.requeue(item, context); },
       buildTasks: function (item) {
-        var priorityMonths = (item.priorityMonths || item.months || []).map(normalizeYearMonthKey_).filter(Boolean);
+        var priorityMonths = (item.priorityMonths || item.months || []).map(normalizeYearMonthKey_).filter(function (month) { return new RegExp('^' + year + '-(0[1-9]|1[0-2])$').test(month); });
         var currentMonth = Utilities.formatDate(new Date(), APP_CONFIG.timezone, 'yyyy-MM');
-        if (priorityMonths.indexOf(currentMonth) < 0) priorityMonths.push(currentMonth);
+        if (currentMonth.indexOf(year + '-') === 0 && priorityMonths.indexOf(currentMonth) < 0) priorityMonths.push(currentMonth);
         item.priorityMonths = priorityMonths.sort().reverse();
         // Publish the lists the browser reads before paged overview capture.
         var tasks = [['fundTransactions', ''], ['fundLoans', '']];
@@ -1185,7 +1208,7 @@ var SupabaseService = (function () {
             tasks.push(['fundCatalog', group]);
           });
         } else {
-          var months = (item.months || []).map(normalizeYearMonthKey_).filter(Boolean);
+          var months = (item.months || []).map(normalizeYearMonthKey_).filter(function (month) { return new RegExp('^' + year + '-(0[1-9]|1[0-2])$').test(month); });
           if (!months.length) throw new Error('Fund refresh has no valid month scope.');
           tasks = tasks.concat(monthTasks(months.filter(function (month) { return priorityMonths.indexOf(month) < 0; })));
         }
@@ -1213,9 +1236,12 @@ var SupabaseService = (function () {
           var seen = {};
           overview.months.forEach(function (month) {
             var key = normalizeYearMonthKey_(month && month.key);
-            if (key) seen[key] = true;
+            if (new RegExp('^' + year + '-(0[1-9]|1[0-2])$').test(key)) seen[key] = true;
           });
-          item.months = Object.keys(seen).concat(item.months || []).filter(function (month, index, all) { return all.indexOf(month) === index; }).sort().reverse();
+          // Range readers need every calendar month, including no-activity periods.
+          // Builders compute balances from the verified source; absence is not zero.
+          for (var m = 1; m <= 12; m++) seen[year + '-' + ('0' + m).slice(-2)] = true;
+          item.months = Object.keys(seen).sort().reverse();
           if (!item.months.length) throw new Error('Fund month discovery returned no months.');
           added = monthTasks(item.months.filter(function (month) { return (item.priorityMonths || []).indexOf(month) < 0; }));
           result = { ok: true };
@@ -2137,6 +2163,7 @@ var SupabaseService = (function () {
         workbookYear: activeWorkbookYear_(),
         module: moduleName,
         queueName: 'signal',
+        requestDispatch: true,
         sourceType: 'sheet-trigger:' + eventTypes.join('+'),
         sheetNames: scopes.map(function (scope) { return scope && scope.sheetName; }),
         gridIds: scopes.map(function (scope) { return scope && scope.gridId; }),
@@ -2153,11 +2180,8 @@ var SupabaseService = (function () {
         sourceDataVersion: '',
         semanticBuildStamp: clean_(typeof RUNTIME_BUILD_STAMP !== 'undefined' ? RUNTIME_BUILD_STAMP : 'unversioned-local')
       });
-      // Installable Sheet triggers must return after persisting their durable
-      // signal. Running the foreground shadow worker here can hold the trigger
-      // for more than a minute, which delays visibility of the signal and the
-      // notification freshness wake-up. The minute reconciler owns dispatch
-      // for this shadow row; web-app writes keep their direct foreground path.
+      // Enqueue + dispatch intent commit together. The trigger performs only
+      // bounded metadata I/O; the independent reconciler claims/builds later.
       return recorded;
     } catch (error) {
       console.log('sync_generation_producer_shadow_failed');
@@ -2253,6 +2277,7 @@ var SupabaseService = (function () {
       getReportDataVersion: function () { return ReportService.getReportDataVersion(); },
       getReportCacheVersion: function () { return ReportService.getReportCacheVersion(); },
       upsertReportBundle: function (options) { return SupabaseReportCacheRepository.upsertBundle(options); },
+      beginPublicationRead: function (dataVersion) { return SupabaseReportCacheRepository.beginRead(APP_CONFIG.spreadsheetId, dataVersion); },
       buildReportBundleRow: function (options) { return SupabaseReportCacheRepository.buildBundleRow(options); },
       syncPayrollExplanations: syncPayrollExplanationMonth,
       getDashboard: function (month, forceRefresh, options) {

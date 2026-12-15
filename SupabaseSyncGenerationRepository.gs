@@ -32,6 +32,10 @@ var SupabaseSyncGenerationRepository = (function () {
     }));
   }
 
+  function enqueueForDispatch(row) {
+    return first_(SupabaseHttpClient.callRpc('enqueue_sync_generation_for_dispatch', { p_generation: row }));
+  }
+
   function claimOne(eventKey, workerId, staleSeconds, leaseSeconds) {
     return first_(SupabaseHttpClient.callRpc('claim_sync_generation', {
       p_event_key: eventKey,
@@ -88,7 +92,8 @@ var SupabaseSyncGenerationRepository = (function () {
       p_dashboard_payload: input.dashboardRow.payload,
       p_dashboard_details_hash: input.dashboardRow.details_hash,
       p_semantic_build_stamp: input.semanticBuildStamp || 'unversioned',
-      p_audience: publicationAudience_(input && input.audience)
+      p_audience: publicationAudience_(input && input.audience),
+      p_read_token: input.readToken || null
     }));
   }
 
@@ -138,6 +143,7 @@ var SupabaseSyncGenerationRepository = (function () {
 
   return {
     enqueue: enqueue,
+    enqueueForDispatch: enqueueForDispatch,
     requestDispatch: requestDispatch,
     claimOne: claimOne,
     claimBatch: claimBatch,

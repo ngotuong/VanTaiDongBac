@@ -19,13 +19,17 @@ var TransportRefreshWorker = (function () {
     // A catalog edit must reach its read model before unrelated historical work.
     var tasks = unique_(item.catalogs).map(function (sheet) { return ['catalog', sheet]; });
     var sheets = unique_(item.sheets);
+    // Fuel options derive from transaction columns, not a DM_* catalog table.
+    // Keep this dependency for direct edits and probe-managed fast publication.
+    var fuelOptions = !(item.catalogs || []).length && sheets.indexOf('NL_Dau') >= 0
+      ? [['catalogOptions', ''], ['catalogOptions', 'dau']] : [];
     var pairMonth = unique_(item.priorityMonths).filter(function (month) {
       return (item.months || []).indexOf(month) >= 0;
     }).sort().reverse()[0] || unique_(item.months).sort().reverse()[0] || context.currentMonth || '';
     var fastLane = item.priority === true && item.full !== true && item.refreshDashboard === true && !!pairMonth;
     // A scoped human-edit burst has already observed the 15-second quiet
     // window. Publish Dashboard + Report atomically before manage caches.
-    if (fastLane) tasks.push(['publishGeneration', pairMonth], ['background']);
+    if (fastLane) tasks = tasks.concat([['publishGeneration', pairMonth], ['background']], fuelOptions);
     sheets.forEach(function (sheet) {
       if ((item.fastManagedSheets || []).indexOf(sheet) >= 0) return;
       tasks.push(['manage', sheet]);
@@ -41,7 +45,7 @@ var TransportRefreshWorker = (function () {
         return reports.length > 1 ? [reports[0], ['background']].concat(reports.slice(1)) : reports;
       }
     }
-    if (!fastLane) tasks.push(['background']);
+    if (!fastLane) tasks = tasks.concat(fuelOptions, [['background']]);
     if (item.full) sheets.forEach(function (sheet) { tasks.push(['discoverManage', sheet]); });
     tasks.push(['prepareReports']);
     if ((item.catalogs || []).length) {

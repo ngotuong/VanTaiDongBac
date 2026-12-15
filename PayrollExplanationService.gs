@@ -5,7 +5,7 @@ var PayrollExplanationService = (function () {
     'BC_BangLuong', 'XL_LuongNhanSu', 'XL_LuongTheoXe', 'NL_ChamCong',
     'NL_TaiXe', 'SYS_AggTaiXeNgay', 'DM_LuongChuyen', 'DM_DuAn', 'DM_NhanSu',
     'DM_ThamSo', 'XL_ThuongQuanLy', 'DM_ThuongQuanLy', 'DM_LichSuNhanSu', 'SYS_AggThuongTuyen',
-    'SYS_AggThuongQLNhanSu'
+    'SYS_AggThuongQLNhanSu', 'DM_PhanCongXe', 'DM_CheDoLuong'
   ];
   var TOLERANCE = 0.5;
 
@@ -34,13 +34,17 @@ var PayrollExplanationService = (function () {
       return normalizeMonth_(value_(record, ['Tháng'])) === normalizedMonth;
     });
     var managementRuleRows = readRecords_(spreadsheet, 'DM_ThuongQuanLy', 1);
+    var salaryModeRows = readRecords_(spreadsheet, 'DM_CheDoLuong', 1,
+      ['Nhân sự', 'Chế độ lương', 'Hiệu lực từ', 'Hiệu lực đến']);
     var dailyContext = createDailyContext_(normalizedMonth, {
       driverRows: readOptionalRecords_(spreadsheet, 'NL_TaiXe', 1),
       aggregateRows: readOptionalRecords_(spreadsheet, 'SYS_AggTaiXeNgay', 1),
       rateRows: readOptionalRecords_(spreadsheet, 'DM_LuongChuyen', 1),
       projectRows: readOptionalRecords_(spreadsheet, 'DM_DuAn', 1),
       employeeRows: employeeSourceRows,
-      parameterRows: readOptionalRecords_(spreadsheet, 'DM_ThamSo', 1)
+      parameterRows: readOptionalRecords_(spreadsheet, 'DM_ThamSo', 1),
+      assignmentRows: readOptionalRecords_(spreadsheet, 'DM_PhanCongXe', 1),
+      hasAssignmentSource: Boolean(spreadsheet.getSheetByName('DM_PhanCongXe'))
     });
 
     var employeeRows = finalRows.concat(personnelRows);
@@ -76,6 +80,7 @@ var PayrollExplanationService = (function () {
         managementTotals: managementTotals,
         managementBonusRows: managementBonusRows,
         managementRuleRows: managementRuleRows,
+        salaryMode: salaryMode_(salaryModeRows, employeeName, normalizedMonth),
         keyCollision: Boolean(collisions[employeeKey]),
         sourceDataVersion: sourceDataVersion,
         syncedAt: syncedAt
@@ -105,7 +110,8 @@ var PayrollExplanationService = (function () {
       input.recruitmentTotals,
       input.managementTotals,
       finalPayroll ? finalPayroll.reward : 0,
-      warnings
+      warnings,
+      input.salaryMode
     );
     var reconciliation = [];
 
@@ -154,7 +160,7 @@ var PayrollExplanationService = (function () {
     };
   }
 
-  function buildRoleEvidence_(role, employeeKey, month, employeeRows, managementRows, ruleRows, recruitmentTotals, managementTotals, reportedReward, warnings) {
+  function buildRoleEvidence_(role, employeeKey, month, employeeRows, managementRows, ruleRows, recruitmentTotals, managementTotals, reportedReward, warnings, salaryMode) {
     var normalizedRole = normalizeText_(role);
     var isManager = normalizedRole === normalizeText_('Quản lý');
     var isRecruiter = normalizedRole === normalizeText_('Người tuyển');
@@ -196,7 +202,11 @@ var PayrollExplanationService = (function () {
 
     var bounds = monthBounds_(month);
     var rate = recruitmentRate_(ruleRows, bounds.start);
-    var recruitedPeople = recruitmentEvidence_(employeeRows, employeeKey, bounds, rate);
+    var recruitmentIssues = [];
+    var recruitedPeople = recruitmentEvidence_(employeeRows, employeeKey, bounds, rate, recruitmentIssues);
+    recruitmentIssues.forEach(function (code) {
+      warnings.push(code + ': Lịch sử làm việc của người tuyển không hợp lệ hoặc chồng lấn; cần đối soát trước khi giải thích thưởng.');
+    });
     var recruitmentBonusTotal = Math.round(recruitedPeople.reduce(function (sum, row) { return sum + row.rawBonus; }, 0) / 1000) * 1000;
     var authoritative = recruitmentTotals.filter(function (record) {
       return normalizeMonth_(value_(record, ['Tháng'])) === month && employeeKey_(value_(record, ['Người tuyển'])) === employeeKey;
@@ -204,7 +214,7 @@ var PayrollExplanationService = (function () {
     if (authoritative.length > 1 || (authoritative.length === 1 && Math.abs(number_(value_(authoritative[0], ['Thưởng tuyển'])) - recruitmentBonusTotal) > TOLERANCE) ||
         (recruitedPeople.length && authoritative.length !== 1)) warnings.push('Thưởng tuyển chưa khớp SYS_AggThuongTuyen; cần kiểm tra lịch sử đợt và quy tắc hiệu lực.');
     recruitedPeople = recruitedPeople.map(function (row) { delete row.rawBonus; return row; });
-    if (!isManager && !isRecruiter && !recruitedPeople.length) return null;
+    if (!isManager && !isRecruiter && !recruitedPeople.length && !salaryMode) return null;
     var managementBonusTotal = managerRows.reduce(function (sum, row) { return sum + row.managementBonus; }, 0);
     var managementBonusBeforeInheritanceTotal = managerRows.reduce(function (sum, row) { return sum + row.managementBonusBeforeInheritance; }, 0);
     var inheritanceAdjustmentTotal = managementBonusTotal - managementBonusBeforeInheritanceTotal;
@@ -217,15 +227,25 @@ var PayrollExplanationService = (function () {
     }
     var explainedRewardTotal = managementBonusTotal + recruitmentBonusTotal;
     if (isManager && reportedReward && !managerRows.length) warnings.push('Thiếu dữ liệu XL_ThuongQuanLy để giải thích thưởng quản lý.');
-    if (isManager && Math.abs(number_(reportedReward) - explainedRewardTotal) > TOLERANCE) {
+    if (!salaryMode && isManager && Math.abs(number_(reportedReward) - explainedRewardTotal) > TOLERANCE) {
       warnings.push('Thưởng quản lý trên bảng lương chưa khớp tổng thưởng KPI sau kế thừa và tuyển người: ' + (number_(reportedReward) - explainedRewardTotal) + '.');
     }
     if (isRecruiter && reportedReward && !recruitedPeople.length && !recruitmentBonusTotal) warnings.push('Thiếu dữ liệu tuyển dụng để giải thích thưởng người tuyển.');
-    if (isRecruiter && Math.abs(number_(reportedReward) - recruitmentBonusTotal) > TOLERANCE) {
+    if (!salaryMode && isRecruiter && Math.abs(number_(reportedReward) - recruitmentBonusTotal) > TOLERANCE) {
       warnings.push('Thưởng người tuyển trên bảng lương chưa khớp số tiền thưởng tuyển dụng từ nguồn: ' + (number_(reportedReward) - recruitmentBonusTotal) + '.');
     }
     var explainedForRole = isManager ? explainedRewardTotal : recruitmentBonusTotal;
-    return {
+    // Keep the computed KPI/recruitment evidence above. The mode controls what
+    // is payable, not whether raw source discrepancies should be checked.
+    if (salaryMode) {
+      if (salaryMode.status !== 'applied') {
+        warnings.push(salaryMode.reason + ': Chế độ lương hoặc khoảng hiệu lực chưa rõ; chưa xác định thưởng thực hưởng.');
+        explainedForRole = null;
+      } else {
+        explainedForRole = salaryMode.name === 'Lương khoán' ? 0 : recruitmentBonusTotal;
+      }
+    }
+    var result = {
       kind: isManager ? 'manager' : (isRecruiter ? 'recruiter' : 'employee'),
       reportedReward: number_(reportedReward),
       managementBonusBeforeInheritanceTotal: managementBonusBeforeInheritanceTotal,
@@ -233,7 +253,7 @@ var PayrollExplanationService = (function () {
       managementBonusTotal: managementBonusTotal,
       recruitmentBonusTotal: recruitmentBonusTotal,
       explainedRewardTotal: explainedForRole,
-      otherReward: number_(reportedReward) - explainedForRole,
+      otherReward: explainedForRole === null ? null : number_(reportedReward) - explainedForRole,
       managerRows: isManager ? managerRows : [],
       recruitedPeople: recruitedPeople,
       rules: rules,
@@ -244,6 +264,56 @@ var PayrollExplanationService = (function () {
       },
       source: isManager ? 'XL_ThuongQuanLy + SYS_AggThuongQLNhanSu + DM_ThuongQuanLy + DM_LichSuNhanSu + SYS_AggThuongTuyen' : 'DM_LichSuNhanSu + SYS_AggThuongTuyen'
     };
+    if (salaryMode) {
+      result.salaryMode = salaryMode;
+      result.payableManagementBonusTotal = salaryMode.status === 'applied' ? 0 : null;
+      result.payableRecruitmentBonusTotal = salaryMode.status === 'applied'
+        ? (salaryMode.name === 'Lương khoán' ? 0 : recruitmentBonusTotal) : null;
+      result.source += ' + DM_CheDoLuong';
+      if (explainedForRole !== null && Math.abs(number_(reportedReward) - explainedForRole) > TOLERANCE) {
+        warnings.push('SALARY_MODE_REWARD_MISMATCH: Thưởng trên bảng lương chưa khớp chế độ ' + salaryMode.name + ': ' + (number_(reportedReward) - explainedForRole) + '.');
+      }
+    }
+    return result;
+  }
+
+  function salaryMode_(records, employeeName, month) {
+    var key = employeeKey_(employeeName);
+    var ownRows = matchingEmployeeRows_(records, key);
+    var bounds = monthBounds_(month);
+    function unavailable(reason) {
+      return { status: 'needs_review', name: '', effectiveFrom: '', effectiveTo: '', source: 'DM_CheDoLuong', reason: reason };
+    }
+    function strictDate(raw) {
+      var text = clean_(raw);
+      var parsed = date_(raw);
+      if (!text || !parsed) return null;
+      if (typeof raw === 'number' || Object.prototype.toString.call(raw) === '[object Date]') return parsed;
+      var local = text.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](20\d{2})$/);
+      var iso = text.match(/^(20\d{2})-(\d{1,2})-(\d{1,2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?$/);
+      var year = local ? Number(local[3]) : iso ? Number(iso[1]) : 0;
+      var monthNumber = local ? Number(local[2]) : iso ? Number(iso[2]) : 0;
+      var day = local ? Number(local[1]) : iso ? Number(iso[3]) : 0;
+      return parsed.getFullYear() === year && parsed.getMonth() + 1 === monthNumber && parsed.getDate() === day ? parsed : null;
+    }
+    var candidates = [];
+    for (var index = 0; index < ownRows.length; index += 1) {
+      var record = ownRows[index];
+      var from = strictDate(value_(record, ['Hiệu lực từ']));
+      var to = strictDate(value_(record, ['Hiệu lực đến']));
+      // Missing/malformed bounds cannot prove that a row is outside this month.
+      if (!from || !to || compareDates_(to, from) < 0) return unavailable('SALARY_MODE_INVALID');
+      if (compareDates_(from, bounds.end) > 0 || compareDates_(to, bounds.start) < 0) continue;
+      if (clean_(value_(record, ['Nhân sự'])).replace(/\s+/g, ' ') !== clean_(employeeName).replace(/\s+/g, ' ')) {
+        return unavailable('SALARY_MODE_AMBIGUOUS');
+      }
+      var name = clean_(value_(record, ['Chế độ lương']));
+      if (name !== 'Lương khoán' && name !== 'Khoán + thưởng') return unavailable('SALARY_MODE_INVALID');
+      candidates.push({ status: 'applied', name: name, effectiveFrom: dateKey_(from), effectiveTo: dateKey_(to), source: 'DM_CheDoLuong' });
+    }
+    // The workbook picks the first overlapping row. Refuse ambiguity instead
+    // of depending on row order, even if two modes occupy disjoint days.
+    return candidates.length > 1 ? unavailable('SALARY_MODE_AMBIGUOUS') : candidates[0] || null;
   }
 
   function recruitmentRate_(records, monthStart) {
@@ -262,19 +332,70 @@ var PayrollExplanationService = (function () {
     return raw / 2;
   }
 
-  function recruitmentEvidence_(records, recruiterKey, bounds, rate) {
-    return records.filter(function (record) {
+  function recruiterEmployment_(records, recruiterKey, bounds) {
+    var ownRows = matchingEmployeeRows_(records, recruiterKey);
+    if (collisionKeys_(ownRows)[recruiterKey]) return { reason: 'RECRUITER_EMPLOYMENT_AMBIGUOUS' };
+    var invalid = false;
+    function parseDate_(raw) {
+      var parsed = date_(raw);
+      if (!clean_(raw)) return null;
+      var parts = clean_(raw).match(/^(\d{1,2})[\/-](\d{1,2})[\/-](20\d{2})$/);
+      if (!parsed || (parts && (parsed.getDate() !== Number(parts[1]) || parsed.getMonth() + 1 !== Number(parts[2]) || parsed.getFullYear() !== Number(parts[3])))) invalid = true;
+      var iso = clean_(raw).match(/^(20\d{2})-(\d{1,2})-(\d{1,2})/);
+      if (parsed && iso && (parsed.getFullYear() !== Number(iso[1]) || parsed.getMonth() + 1 !== Number(iso[2]) || parsed.getDate() !== Number(iso[3]))) invalid = true;
+      return parsed;
+    }
+    var periods = ownRows.map(function (record) {
+      var start = parseDate_(value_(record, ['Ngày vào']));
+      var end = parseDate_(value_(record, ['Ngày nghỉ']));
+      if (start && end && compareDates_(end, start) < 0) invalid = true;
+      return { start: start, end: end };
+    }).filter(function (period) { return period.start; });
+    if (invalid) return { reason: 'RECRUITER_EMPLOYMENT_INVALID' };
+    // SYS_AggThuongTuyen treats a recruiter as external until their first
+    // dated employment starts by month end. Reward eligibility of the
+    // recruiter's own period (ĐỦ/CHỜ/KHÔNG ĐỦ) does not affect employment.
+    if (!periods.some(function (period) { return compareDates_(period.start, bounds.end) <= 0; })) return { periods: null };
+    periods = periods.map(function (period) {
+      return {
+        start: compareDates_(period.start, bounds.start) > 0 ? period.start : bounds.start,
+        end: period.end && compareDates_(period.end, bounds.end) < 0 ? period.end : bounds.end
+      };
+    }).filter(function (period) { return compareDates_(period.start, period.end) <= 0; })
+      .sort(function (a, b) { return compareDates_(a.start, b.start); });
+    for (var index = 1; index < periods.length; index += 1) {
+      if (compareDates_(periods[index].start, periods[index - 1].end) <= 0) return { reason: 'RECRUITER_EMPLOYMENT_AMBIGUOUS' };
+    }
+    return { periods: periods };
+  }
+
+  function recruitmentEvidence_(records, recruiterKey, bounds, rate, issues) {
+    var recruitedRows = records.filter(function (record) {
       return employeeKey_(value_(record, ['Người tuyển'])) === recruiterKey && clean_(value_(record, ['Điều kiện thưởng'])) === 'ĐỦ';
-    }).map(function (record) {
+    });
+    if (!recruitedRows.length) return [];
+    var employment = recruiterEmployment_(records, recruiterKey, bounds);
+    if (employment.reason) {
+      issues.push(employment.reason);
+      return [];
+    }
+    return recruitedRows.reduce(function (result, record) {
       var start = bounds.start, end = bounds.end;
       ['Tính thưởng từ', 'Ngày vào'].forEach(function (name) { var d = date_(value_(record, [name])); if (d && compareDates_(d, start) > 0) start = d; });
       ['Dừng thưởng', 'Ngày nghỉ'].forEach(function (name) { var d = date_(value_(record, [name])); if (d && compareDates_(d, end) < 0) end = d; });
-      var days = compareDates_(start, end) <= 0 ? inclusiveDays_(start, end) : 0;
-      var raw = days * rate / bounds.end.getDate();
-      return { employeeName: clean_(value_(record, ['Nhân sự'])), joinedDate: serialize_(value_(record, ['Ngày vào'])),
-        rewardFrom: dateKey_(start), rewardTo: dateKey_(end), company: clean_(value_(record, ['Công ty'])),
-        employmentPeriod: clean_(value_(record, ['Đợt'])), eligibleDays: days, rawBonus: raw, bonus: Math.round(raw / 1000) * 1000 };
-    }).filter(function (row) { return row.employeeName && row.rawBonus > 0; });
+      (employment.periods === null ? [{ start: start, end: end }] : employment.periods).forEach(function (period) {
+        var from = compareDates_(period.start, start) > 0 ? period.start : start;
+        var to = compareDates_(period.end, end) < 0 ? period.end : end;
+        var days = compareDates_(from, to) <= 0 ? inclusiveDays_(from, to) : 0;
+        var raw = days * rate / bounds.end.getDate();
+        var employeeName = clean_(value_(record, ['Nhân sự']));
+        if (!employeeName || !(raw > 0)) return;
+        result.push({ employeeName: employeeName, joinedDate: serialize_(value_(record, ['Ngày vào'])),
+          rewardFrom: dateKey_(from), rewardTo: dateKey_(to), company: clean_(value_(record, ['Công ty'])),
+          employmentPeriod: clean_(value_(record, ['Đợt'])), eligibleDays: days, rawBonus: raw, bonus: Math.round(raw / 1000) * 1000 });
+      });
+      return result;
+    }, []);
   }
 
   function mapFinalPayroll_(record) {
@@ -341,13 +462,18 @@ var PayrollExplanationService = (function () {
 
   function buildSalaryLine_(record, employeeKey, month, context, bundleWarnings) {
     var line = mapSalaryLine_(record);
-    if (normalizeText_(line.calculationType) !== normalizeText_('HỖN_HỢP')) return line;
-    if (!context || compareDates_(context.monthStart, context.dailyEffectiveFrom) < 0) return line;
-
     var lineWarnings = [];
+    var progressive = context && normalizeText_(line.operationsGroup) === normalizeText_('Tràng Duệ')
+      && compareDates_(context.monthStart, new Date(2026, 10, 1)) >= 0;
+    if (!progressive && normalizeText_(line.calculationType) !== normalizeText_('HỖN_HỢP')) return line;
+    if (!context || (!progressive && compareDates_(context.monthStart, context.dailyEffectiveFrom) < 0)) return line;
+    if (progressive) {
+      line.progressiveBasis = progressiveRateBasis_(line, month, context, lineWarnings);
+      line.rate = line.progressiveBasis.averageRate;
+    }
     var terminationDate = context.terminationByEmployee[employeeKey] || null;
     var vehicleTripsAfterCutoff = line.vehicleTrips;
-    if (terminationDate && compareDates_(terminationDate, context.monthStart) >= 0 && compareDates_(terminationDate, context.monthEnd) <= 0) {
+    if (!progressive && terminationDate && compareDates_(terminationDate, context.monthStart) >= 0 && compareDates_(terminationDate, context.monthEnd) <= 0) {
       vehicleTripsAfterCutoff = context.driverRows.reduce(function (total, sourceRow) {
         if (normalizeMonth_(value_(sourceRow, ['Tháng'])) !== month) return total;
         if (clean_(value_(sourceRow, ['Biển số'])) !== line.vehicle) return total;
@@ -359,10 +485,12 @@ var PayrollExplanationService = (function () {
     }
 
     var threshold = vehicleTripsAfterCutoff + line.operationsKpiAdjustment;
-    var oneRateResult = selectRate_('1_LAI', line.operationsGroup, threshold, context);
-    var multiRateResult = selectRate_('NHIEU_LAI', line.operationsGroup, threshold, context);
-    collectRateWarnings_(oneRateResult, '1_LAI', line, lineWarnings);
-    collectRateWarnings_(multiRateResult, 'NHIEU_LAI', line, lineWarnings);
+    var oneRateResult = progressive ? { rate: line.rate } : selectRate_('1_LAI', line.operationsGroup, threshold, context);
+    var multiRateResult = progressive ? { rate: line.rate } : selectRate_('NHIEU_LAI', line.operationsGroup, threshold, context);
+    if (!progressive) {
+      collectRateWarnings_(oneRateResult, '1_LAI', line, lineWarnings);
+      collectRateWarnings_(multiRateResult, 'NHIEU_LAI', line, lineWarnings);
+    }
 
     var dailyByDate = {};
     context.driverRows.forEach(function (sourceRow) {
@@ -430,7 +558,7 @@ var PayrollExplanationService = (function () {
     if (!breakdown.tripCountMatched) addEvidenceWarning_(lineWarnings, 'DAILY_TRIP_TOTAL_MISMATCH', 'Tổng chuyến theo ngày lệch XL_LuongTheoXe.Cá nhân: ' + breakdown.tripDifference + '.', '');
     if (!breakdown.salaryMatched) addEvidenceWarning_(lineWarnings, 'DAILY_SALARY_TOTAL_MISMATCH', 'Tổng tiền theo ngày lệch XL_LuongTheoXe.Lương chuyến: ' + breakdown.salaryDifference + '.', '');
 
-    line.rateBasis = {
+    line.rateBasis = progressive ? null : {
       vehicleTripsReported: line.vehicleTrips,
       vehicleTripsAfterTerminationCutoff: vehicleTripsAfterCutoff,
       operationsKpiAdjustment: line.operationsKpiAdjustment,
@@ -468,7 +596,9 @@ var PayrollExplanationService = (function () {
       rateRows: readOptionalRecords_(spreadsheet, 'DM_LuongChuyen', 1),
       projectRows: readOptionalRecords_(spreadsheet, 'DM_DuAn', 1),
       employeeRows: readOptionalRecords_(spreadsheet, 'DM_NhanSu', 1),
-      parameterRows: readOptionalRecords_(spreadsheet, 'DM_ThamSo', 1)
+      parameterRows: readOptionalRecords_(spreadsheet, 'DM_ThamSo', 1),
+      assignmentRows: readOptionalRecords_(spreadsheet, 'DM_PhanCongXe', 1),
+      hasAssignmentSource: Boolean(spreadsheet.getSheetByName('DM_PhanCongXe'))
     });
     var linesByEmployeeVehicle = {};
     salaryRows.forEach(function (record) {
@@ -533,7 +663,7 @@ var PayrollExplanationService = (function () {
       var line = candidates[0];
       var mixed = normalizeText_(line.calculationType) === normalizeText_('HỖN_HỢP');
       var rate = line.rate;
-      if (mixed) {
+      if (mixed || line.progressiveBasis) {
         var dailyMatches = line.dailyEvidence.filter(function (item) { return item.date === targetDateKey; });
         var daily = dailyMatches.length === 1 ? dailyMatches[0] : null;
         var evidenceMatched = line.dailyEvidenceStatus === 'matched' && daily && daily.keyStatus === 'matched' && normalizeText_(daily.sourceCheck) === 'ok';
@@ -593,7 +723,6 @@ var PayrollExplanationService = (function () {
       personnelByEmployee[key].push(record);
     });
 
-    var activeDriverKeys = {};
     var fixedSalary = 0;
     var fixedMatchedRows = 0;
     var fixedUnmatchedRows = 0;
@@ -609,8 +738,6 @@ var PayrollExplanationService = (function () {
       var terminationDate = date_(value_(record, ['Ngày nghỉ', 'Ngày nghỉ việc']));
       if (joinedDate && compareDates_(targetDate, joinedDate) < 0) return;
       if (terminationDate && compareDates_(targetDate, terminationDate) > 0) return;
-      activeDriverKeys[employeeKey] = true;
-
       var overlappingAttendance = attendanceRows.filter(function (attendance) {
         if (employeeKey_(value_(attendance, ['Nhân sự', 'Tài xế'])) !== employeeKey) return false;
         var fromDate = date_(value_(attendance, ['Từ ngày']));
@@ -649,17 +776,21 @@ var PayrollExplanationService = (function () {
 
     var recruitmentBonus = 0;
     var recruitmentMatchedRows = 0;
+    var recruitmentUnmatchedRows = 0;
     var bounds = monthBounds_(month);
     var rate = recruitmentRate_(recruitmentRules, bounds.start);
-    Object.keys(activeDriverKeys).forEach(function (recruiterKey) {
-      recruitmentEvidence_(employeeRows, recruiterKey, bounds, rate).forEach(function (evidence) {
+    Object.keys(personnelByEmployee).forEach(function (recruiterKey) {
+      if (personnelByEmployee[recruiterKey].length !== 1) return;
+      var issues = [];
+      recruitmentEvidence_(employeeRows, recruiterKey, bounds, rate, issues).forEach(function (evidence) {
         if (targetDateKey < evidence.rewardFrom || targetDateKey > evidence.rewardTo) return;
         recruitmentBonus += rate / bounds.end.getDate();
         recruitmentMatchedRows += 1;
       });
+      issues.forEach(function (code) { reject_(code); recruitmentUnmatchedRows += 1; });
     });
 
-    var fixedAvailable = fixedUnmatchedRows === 0;
+    var fixedAvailable = fixedUnmatchedRows === 0 && recruitmentUnmatchedRows === 0;
     var available = trip.available === true && fixedAvailable;
     return {
       available: available,
@@ -668,8 +799,88 @@ var PayrollExplanationService = (function () {
       fixedSalary: fixedSalary,
       recruitmentBonus: recruitmentBonus,
       matchedRows: (trip.matchedRows || 0) + fixedMatchedRows + recruitmentMatchedRows,
-      unmatchedRows: (trip.unmatchedRows || 0) + fixedUnmatchedRows,
+      unmatchedRows: (trip.unmatchedRows || 0) + fixedUnmatchedRows + recruitmentUnmatchedRows,
       reasonCounts: reasonCounts
+    };
+  }
+
+  // Read-only reconstruction of the Tràng Duệ branch in XL_LuongTheoXe!J2
+  // effective 01/11/2026. Daily driver count does not select a different rate.
+  function progressiveRateBasis_(line, month, context, warnings) {
+    var mode = line.calculationType === '1_LAI' ? '1_LAI'
+      : ['NHIEU_LAI', 'HỖN_HỢP'].indexOf(line.calculationType) >= 0 ? 'NHIEU_LAI'
+      : line.driverCount === 1 ? '1_LAI' : 'NHIEU_LAI';
+    var rules = context.rateRows.filter(function (record) {
+      var from = date_(value_(record, ['Hiệu lực từ']));
+      var to = date_(value_(record, ['Hiệu lực đến']));
+      return normalizeText_(value_(record, ['Mã loại tính'])) === normalizeText_(mode)
+        && normalizeText_(value_(record, ['Nhóm vận hành'])) === normalizeText_(line.operationsGroup)
+        && (!from || compareDates_(from, context.monthEnd) <= 0)
+        && (!to || compareDates_(to, context.monthStart) >= 0);
+    }).sort(function (a, b) { return number_(value_(a, ['Từ'])) - number_(value_(b, ['Từ'])); });
+    var validRules = rules.length === 2
+      && number_(value_(rules[0], ['Từ'])) === 0
+      && number_(value_(rules[0], ['Đến'])) >= 0
+      && number_(value_(rules[1], ['Từ'])) > number_(value_(rules[0], ['Đến']))
+      && rules.every(function (row) { return number_(value_(row, ['Đơn giá'])) > 0; });
+    if (!validRules) addEvidenceWarning_(warnings, 'PROGRESSIVE_RULES_INVALID', 'Cần đúng hai bậc lương hợp lệ, không trùng hiệu lực cho ' + mode + '.', '');
+    if (!context.hasAssignmentSource) addEvidenceWarning_(warnings, 'INHERITANCE_SOURCE_MISSING', 'Thiếu DM_PhanCongXe để kiểm chứng chuyến kế thừa.', '');
+
+    function assignmentMatches_(record) {
+      return normalizeText_(value_(record, ['Biển số xe', 'Biển số'])) === normalizeText_(line.vehicle)
+        && normalizeText_(value_(record, ['Nhóm vận hành'])) === normalizeText_(line.operationsGroup);
+    }
+    var assignments = context.assignmentRows.filter(function (record) {
+      var from = date_(value_(record, ['Từ ngày']));
+      var inheritanceType = clean_(value_(record, ['Kiểu kế thừa']));
+      return assignmentMatches_(record) && from && compareDates_(from, context.monthStart) >= 0
+        && compareDates_(from, context.monthEnd) <= 0 && clean_(value_(record, ['Kế thừa từ nhóm']))
+        && inheritanceType && normalizeText_(inheritanceType) !== normalizeText_('Không');
+    }).sort(function (a, b) { return compareDates_(date_(value_(b, ['Từ ngày'])), date_(value_(a, ['Từ ngày']))); });
+    var transferDate = assignments.length ? date_(value_(assignments[0], ['Từ ngày'])) : null;
+    // The Sheet selects the first row at this date. Refuse an ambiguous key.
+    var selected = transferDate ? context.assignmentRows.filter(function (record) {
+      return assignmentMatches_(record) && dateKey_(date_(value_(record, ['Từ ngày']))) === dateKey_(transferDate);
+    }) : [];
+    if (selected.length > 1) addEvidenceWarning_(warnings, 'INHERITANCE_AMBIGUOUS', 'Có nhiều phân công cho cùng ngày chuyển xe và nhóm.', dateKey_(transferDate));
+    var inheritedGroup = selected.length ? clean_(value_(selected[0], ['Kế thừa từ nhóm'])) : '';
+    var inheritanceType = selected.length ? clean_(value_(selected[0], ['Kiểu kế thừa'])) : '';
+    var inheritedTrips = 0;
+    if (transferDate && inheritedGroup && inheritanceType === 'Chuyến + giảm KPI') {
+      var seen = {};
+      context.aggregateRows.forEach(function (record) {
+        var day = date_(value_(record, ['Ngày']));
+        if (normalizeMonth_(value_(record, ['Tháng'])) !== month
+          || normalizeText_(value_(record, ['Biển số'])) !== normalizeText_(line.vehicle)
+          || normalizeText_(value_(record, ['Nhóm vận hành'])) !== normalizeText_(inheritedGroup)
+          || !day || compareDates_(day, transferDate) >= 0) return;
+        var key = dateKey_(day);
+        if (seen[key]) addEvidenceWarning_(warnings, 'INHERITANCE_AGGREGATE_AMBIGUOUS', 'Trùng dòng tổng hợp chuyến kế thừa.', key);
+        seen[key] = true;
+        inheritedTrips += number_(value_(record, ['Tổng chuyến']));
+      });
+    }
+    var baseThreshold = validRules ? number_(value_(rules[0], ['Đến'])) : 0;
+    var lowRate = validRules ? number_(value_(rules[0], ['Đơn giá'])) : null;
+    var highRate = validRules ? number_(value_(rules[1], ['Đơn giá'])) : null;
+    var effectiveThreshold = Math.max(0, baseThreshold - line.operationsKpiAdjustment - inheritedTrips);
+    var lowTrips = Math.min(Math.max(0, line.vehicleTrips), effectiveThreshold);
+    var highTrips = Math.max(0, line.vehicleTrips - effectiveThreshold);
+    if (line.vehicleTrips < 0 || line.individualTrips < 0 || inheritedTrips < 0) addEvidenceWarning_(warnings, 'PROGRESSIVE_TRIPS_INVALID', 'Số chuyến dùng tính bình quân không được âm.', '');
+    var averageRate = validRules ? line.vehicleTrips <= 0 ? lowRate
+      : (lowTrips * lowRate + highTrips * highRate) / line.vehicleTrips : null;
+    var calculatedSalary = averageRate === null ? null : Math.round(line.individualTrips * averageRate);
+    if (calculatedSalary === null || Math.abs(calculatedSalary - line.tripSalary) > TOLERANCE) {
+      addEvidenceWarning_(warnings, 'PROGRESSIVE_SALARY_MISMATCH', 'Lương bình quân hai bậc không khớp XL_LuongTheoXe.Lương chuyến.', '');
+    }
+    return {
+      method: 'vehicle_progressive_average', mode: mode, baseThreshold: baseThreshold,
+      operationsKpiAdjustment: line.operationsKpiAdjustment, inheritedTrips: inheritedTrips,
+      inheritanceGroup: inheritedGroup, inheritanceType: inheritanceType,
+      transferDate: transferDate ? dateKey_(transferDate) : '', effectiveThreshold: effectiveThreshold,
+      vehicleTrips: line.vehicleTrips, lowTrips: lowTrips, highTrips: highTrips,
+      lowRate: lowRate, highRate: highRate, averageRate: averageRate,
+      calculatedSalary: calculatedSalary, source: 'XL_LuongTheoXe!J + DM_LuongChuyen + DM_PhanCongXe + SYS_AggTaiXeNgay'
     };
   }
 
@@ -685,7 +896,8 @@ var PayrollExplanationService = (function () {
     var totalTrips = dailyEvidence.reduce(function (total, item) { return total + item.individualTrips; }, 0);
     var oneSalary = sumAmount(one);
     var multiSalary = sumAmount(multi);
-    var totalSalary = oneSalary + multiSalary;
+    // XL_LuongTheoXe!J rounds once per employee/vehicle, never once per day.
+    var totalSalary = line.progressiveBasis ? Math.round(oneSalary + multiSalary) : oneSalary + multiSalary;
     var tripDifference = totalTrips - line.individualTrips;
     var salaryDifference = totalSalary - line.tripSalary;
     return {
@@ -776,6 +988,9 @@ var PayrollExplanationService = (function () {
       dailyEffectiveFrom: date_(effectiveValue) || new Date(2026, 8, 1),
       driverRows: input.driverRows,
       rateRows: input.rateRows,
+      aggregateRows: input.aggregateRows,
+      assignmentRows: input.assignmentRows || [],
+      hasAssignmentSource: input.hasAssignmentSource,
       projectGroupByProject: projectGroupByProject,
       aggregateByKey: aggregateByKey,
       terminationByEmployee: terminationByEmployee
@@ -822,18 +1037,26 @@ var PayrollExplanationService = (function () {
     if (!matched) warnings.push('Sai lệch ' + field + ': ' + difference + '.');
   }
 
-  function readRecords_(spreadsheet, sheetName, headerRow) {
+  function readRecords_(spreadsheet, sheetName, headerRow, requiredHeaders) {
     var sheet = spreadsheet.getSheetByName(sheetName);
     if (!sheet) throw new Error('Không tìm thấy sheet ' + sheetName + '.');
     var lastRow = sheet.getLastRow();
     var lastColumn = sheet.getLastColumn();
-    if (lastRow < headerRow || lastColumn < 1) return [];
+    if (lastRow < headerRow || lastColumn < 1) {
+      if (requiredHeaders) throw new Error(sheetName + ': thiếu header bắt buộc.');
+      return [];
+    }
     var matrix = sheet.getRange(headerRow, 1, lastRow - headerRow + 1, lastColumn).getValues();
     if (!matrix.length) return [];
     matrix.slice(1).forEach(function (row, index) { row.forEach(function (cell) {
       if (typeof cell === 'string' && /^#(?:REF!|VALUE!|N\/A|DIV\/0!|NUM!|NAME\?|ERROR!)/.test(cell)) throw new Error(sheetName + ' dòng ' + (headerRow + index + 1) + ': lỗi công thức ' + cell);
     }); });
     var headers = matrix[0].map(normalizeHeader_);
+    (requiredHeaders || []).forEach(function (header) {
+      if (headers.filter(function (item) { return item === normalizeHeader_(header); }).length !== 1) {
+        throw new Error(sheetName + ': thiếu hoặc trùng header ' + header + '.');
+      }
+    });
     return matrix.slice(1).filter(function (row) {
       return row.some(function (cell) { return clean_(cell); });
     }).map(function (row) {

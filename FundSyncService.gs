@@ -133,6 +133,7 @@ var FundSyncService = (function () {
     var payload = context.getFundTransactions(safeYear, normalized);
     var syncedAt = context.nowISOString();
     if (normalized.month && payload && payload.completeCapture === true && payload.cacheVersion) {
+      if (payload.selectedMonth && normalizeFundMonthKey(payload.selectedMonth, context.clean) !== normalized.month) throw new Error('Fund transaction capture month mismatch.');
       var transactions = Array.isArray(payload.transactions) ? payload.transactions : [];
       var pageCount = Math.max(1, Math.ceil(transactions.length / FUND_TRANSACTION_CACHE_PAGE_SIZE));
       var pageRows = [];
@@ -148,12 +149,12 @@ var FundSyncService = (function () {
           },
           synced_at: syncedAt
         });
-      }
-      for (var batchStart = 0; batchStart < pageRows.length; batchStart += FUND_TRANSACTION_UPSERT_BATCH_SIZE) {
-        context.upsertRows(TABLE_FUND_TRANSACTION_BUNDLES, pageRows.slice(batchStart, batchStart + FUND_TRANSACTION_UPSERT_BATCH_SIZE), 'year,filter_key');
+        if (payload.fundCapturedAt) pageRows[pageRows.length - 1].payload.fundCapturedAt = payload.fundCapturedAt;
+        if (payload.fundSourceVersion) pageRows[pageRows.length - 1].payload.fundSourceVersion = payload.fundSourceVersion;
       }
       var manifest = {};
       Object.keys(payload).forEach(function (key) { if (key !== 'transactions' && key !== 'completeCapture') manifest[key] = payload[key]; });
+      manifest.selectedMonth = normalized.month;
       manifest.transactions = transactions.slice(0, FUND_TRANSACTION_CACHE_PAGE_SIZE);
       manifest.totalRows = transactions.length;
       manifest.displayedRows = manifest.transactions.length;
@@ -161,7 +162,19 @@ var FundSyncService = (function () {
       manifest.limited = false;
       manifest.incomplete = false;
       manifest.pagination = { version: payload.cacheVersion, cachePageSize: FUND_TRANSACTION_CACHE_PAGE_SIZE, pageCount: pageCount, totalRows: transactions.length };
-      context.upsertRows(TABLE_FUND_TRANSACTION_BUNDLES, [{ year: safeYear, filter_key: filterKey, payload: manifest, synced_at: syncedAt }], 'year,filter_key');
+      var manifestRow = { year: safeYear, filter_key: filterKey, payload: manifest, synced_at: syncedAt };
+      // The REST writer submits one homogeneous upsert. Never split a combined
+      // publication across requests. Larger captures retain manifest-last order.
+      var combined = context.combineTransactionPages === true && pageRows.length < FUND_TRANSACTION_UPSERT_BATCH_SIZE
+        ? pageRows.concat([manifestRow]) : null;
+      if (combined && JSON.stringify(combined).length <= 512000) {
+        context.upsertRows(TABLE_FUND_TRANSACTION_BUNDLES, combined, 'year,filter_key');
+      } else {
+        for (var batchStart = 0; batchStart < pageRows.length; batchStart += FUND_TRANSACTION_UPSERT_BATCH_SIZE) {
+          context.upsertRows(TABLE_FUND_TRANSACTION_BUNDLES, pageRows.slice(batchStart, batchStart + FUND_TRANSACTION_UPSERT_BATCH_SIZE), 'year,filter_key');
+        }
+        context.upsertRows(TABLE_FUND_TRANSACTION_BUNDLES, [manifestRow], 'year,filter_key');
+      }
       context.deleteRows(TABLE_FUND_TRANSACTION_BUNDLES, {
         year: 'eq.' + safeYear,
         and: '(filter_key.like.' + filterKey + ':version:*,filter_key.not.like.' + filterKey + ':version:' + payload.cacheVersion + ':*)'
@@ -183,6 +196,22 @@ var FundSyncService = (function () {
     return syncFundTransactions(requireYear_(year, context.clean), { month: monthKey, limit: 1000 }, context);
   }
 
+  // A loan bundle depends only on loan rows. Never expose a partial page.
+  function publishSmallLoanBook(year, capture, writer) {
+    var stamp = capture.stamp();
+    var at = writer.nowISOString();
+    var page = capture.read('loans', 2, 200);
+    if (!page || page.nextRow !== 0 || !Array.isArray(page.rows) || !page.rows.length) return null;
+    var version = capture.sourceVersion(stamp);
+    var payload = writer.fromRows(page.rows);
+    if (!version || !payload || payload.ok === false) return null;
+    payload.fundCapturedAt = at;
+    payload.fundSourceVersion = version;
+    if (capture.stamp() !== stamp) return null;
+    syncFundLoanOverview(year, '', Object.assign({}, writer, { getFundLoanOverview: function () { return payload; } }));
+    return { version: version, rowsHash: capture.hash(JSON.stringify(page.rows)) };
+  }
+
   function syncFundLoanOverview(year, month, context) {
     var safeYear = requireYear_(year, context.clean);
     var monthKey = normalizeFundMonthKey(month, context.clean);
@@ -192,6 +221,37 @@ var FundSyncService = (function () {
     context.writeSyncStatus('fund_loans:' + safeYear + ':' + (monthKey || 'latest'), 'fund', 'ok', 'Fund loan cache synced.', syncedAt);
     return { ok: true, table: TABLE_FUND_LOAN_BUNDLES, year: safeYear, monthKey: monthKey, syncedAt: syncedAt };
   }
+
+  // Internal background publication only. Latest/priority surfaces remain single stages.
+  function syncFinancialBatch_(year, months, context, loans) {
+    var safeYear = requireYear_(year, context.clean);
+    if (!Array.isArray(months) || !months.length || months.length > 3) throw new Error('Fund batch requires 1–3 months.');
+    var seen = {};
+    var keys = months.map(function (month) {
+      var key = normalizeFundMonthKey(month, context.clean);
+      if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(key) || key.slice(0, 4) !== safeYear || seen[key]) throw new Error('Invalid Fund batch month.');
+      seen[key] = true; return key;
+    });
+    if (typeof context.assertCurrent !== 'function') throw new Error('Fund batch requires a fresh source guard.');
+    var syncedAt = context.nowISOString();
+    var rows = keys.map(function (month) {
+      return { year: safeYear, month_key: month, payload: loans ? context.getFundLoanOverview(safeYear, { month: month })
+        : context.getFundOverview(safeYear, { month: month }), synced_at: syncedAt };
+    });
+    // Bound request size; let the worker expand to its original single-month stages.
+    if (JSON.stringify(rows).length > 1048576) return { ok: true, requiresSingles: true, months: keys };
+    context.assertCurrent();
+    var table = loans ? TABLE_FUND_LOAN_BUNDLES : TABLE_FUND_OVERVIEW_BUNDLES;
+    context.upsertRows(table, rows, 'year,month_key');
+    keys.forEach(function (month) {
+      context.writeSyncStatus((loans ? 'fund_loans:' : 'fund_overview:') + safeYear + ':' + month, 'fund', 'ok',
+        loans ? 'Fund loan cache synced.' : 'Fund overview cache synced.', syncedAt);
+    });
+    return { ok: true, table: table, year: safeYear, months: keys, syncedAt: syncedAt };
+  }
+
+  function syncFundOverviewBatch(year, months, context) { return syncFinancialBatch_(year, months, context, false); }
+  function syncFundLoanOverviewBatch(year, months, context) { return syncFinancialBatch_(year, months, context, true); }
 
   function syncFundFormOptionsBundle(year, context) {
     var safeYear = requireYear_(year, context.clean);
@@ -278,6 +338,8 @@ var FundSyncService = (function () {
   }
 
   return {
+    publishSmallLoanBook: publishSmallLoanBook,
+    syncFundOverviewBatch: syncFundOverviewBatch, syncFundLoanOverviewBatch: syncFundLoanOverviewBatch,
     syncFundOverview: syncFundOverview, syncFundTransactions: syncFundTransactions,
     syncFundTransactionMonth: syncFundTransactionMonth, syncFundLoanOverview: syncFundLoanOverview,
     syncFundFormOptionsBundle: syncFundFormOptionsBundle, syncFundCatalogBundle: syncFundCatalogBundle,

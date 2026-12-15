@@ -41,7 +41,7 @@ function harness(longContent = false, telemetry = false) {
     } }
   });
   for (const f of ['NormalizationUtils.gs', ...(telemetry ? ['FundSourceProbeService.gs', 'FundTransactionRepository.gs'] : []), 'FundService.gs']) vm.runInContext(fs.readFileSync(f, 'utf8'), sandbox);
-  return { service: sandbox.FundService, requests, logs, marker: (v) => { marker = JSON.stringify(v); } };
+  return { sandbox, service: sandbox.FundService, requests, logs, marker: (v) => { marker = JSON.stringify(v); } };
 }
 
 test('actual paged Fund readers retain row indexes, dates, non-fund flags and financial parity across 200-row boundaries', () => {
@@ -67,6 +67,26 @@ test('a forced Fund source read bypasses the previous cached overview instead of
   assert.equal(result.stale, undefined); assert.equal(result.metrics.find((m) => m.key === 'closingBalance').value, 1225);
 });
 
+test('Overview uses captured transaction pages with exact financial parity and no second transaction scan', () => {
+  const h = harness(false, true), snapshot = { transactions: [], loans: [] };
+  let row = 2;
+  do {
+    const page = h.service.readTransactionSourcePage('2026', row);
+    snapshot.transactions.push(...h.service.getOverviewTransactionsFromPage(page));
+    row = page.nextRow;
+  } while (row);
+  const transactionReads = h.requests.filter((r) => r.name === 'NHAP_THUCHI').length;
+  snapshot.loans = h.service.readOverviewSourcePage('2026', 'loans', 2, 200).rows;
+  snapshot.settings = h.service.readOverviewSourcePage('2026', 'settings', 2, 200).rows;
+  for (const month of ['', '2026-08', '2026-09', '2026-10']) {
+    const actual = h.service.getFundOverviewFromSnapshot({ month }, snapshot);
+    const direct = harness().service.getFundOverview('2026', { month, forceRefresh: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(actual)), JSON.parse(JSON.stringify(direct)), month);
+  }
+  assert.equal(h.requests.filter((r) => r.name === 'NHAP_THUCHI').length, transactionReads);
+  assert.equal(snapshot.transactions.at(-1).rowIndex, 474);
+});
+
 test('Fund runtime cache respects UTF-8 byte limits for long Vietnamese and emoji content', () => {
   const h = harness(true);
   assert.equal(h.service.getFundOverview('2026', { month: '2026-09', forceRefresh: true }).ok, true);
@@ -90,4 +110,236 @@ test('actual Fund source telemetry preserves overview pages/settings and instrum
   }
   assert.ok(records.every(r => r.event !== 'end' || r.ok === true));
   assert.ok(!timed.logs.join('\n').includes('actor'));
+});
+
+test('Fund5.1: reuse only the workbook handle, recheck routing and still read each page', () => {
+  const h = harness(false, true);
+  const reader = {}, opened = [];
+  const book = h.sandbox.SpreadsheetApp.openById();
+  let id = 'qa-a';
+  h.sandbox.PropertiesService.getScriptProperties = () => ({ getProperty: () => id });
+  h.sandbox.SpreadsheetApp.openById = value => { opened.push(value); return book; };
+  for (const first of [2,202,402]) {
+    const page = h.service.readTransactionSourcePage('2026', first, 200, reader);
+    assert.equal(page.startRow, first);
+    assert.equal(page.displayValues.length, first === 402 ? 73 : 200);
+  }
+  assert.deepEqual(opened,['qa-a']);
+  id = 'qa-b';
+  h.service.readTransactionSourcePage('2026', 2, 200, reader);
+  h.service.readTransactionSourcePage('2027', 2, 200, reader);
+  h.service.readTransactionSourcePage('2027', 2, 200, {});
+  assert.deepEqual(opened,['qa-a','qa-b','qa-b','qa-b']);
+});
+
+test('Fund4.8: one workbook per worker route, fresh loan data and single last-row lookup per page', () => {
+  const h = harness(false, true), reader = {}, opened = [];
+  const book = h.sandbox.SpreadsheetApp.openById();
+  const sheet = book.getSheetByName('NHAP_VAY');
+  let id = 'qa-a', lastRowReads = 0;
+  const getLastRow = sheet.getLastRow;
+  sheet.getLastRow = () => { lastRowReads++; return getLastRow(); };
+  h.sandbox.PropertiesService.getScriptProperties = () => ({ getProperty: () => id });
+  h.sandbox.SpreadsheetApp.openById = value => { opened.push(value); return book; };
+  h.service.readTransactionSourcePage('2026', 2, 200, reader);
+  const page = () => h.service.readOverviewSourcePage('2026', 'loans', 2, 200, reader);
+  assert.equal(page().rows[0].amount, 100);
+  h.service.readOverviewSourcePage('2026', 'settings', 2, 200, reader);
+  assert.deepEqual(opened, ['qa-a']);
+  assert.equal(lastRowReads, 1);
+  const requests = h.requests.length;
+  assert.equal(page().rows[0].amount, 100);
+  assert.ok(h.requests.length > requests);
+  id = 'qa-b';
+  page();
+  h.service.readOverviewSourcePage('2027', 'loans', 2, 200, reader);
+  h.service.readOverviewSourcePage('2027', 'loans', 2, 200, {});
+  h.service.readOverviewSourcePage('2027', 'loans', 2, 200);
+  assert.deepEqual(opened, ['qa-a', 'qa-b', 'qa-b', 'qa-b', 'qa-b']);
+  assert.equal(lastRowReads, 6);
+});
+
+for (const count of [200, 201]) {
+  test('priority loan snapshot requires all source rows at boundary ' + count, () => {
+    const h = harness();
+    for (const file of ['FundLoanRepository.gs', 'FundLoanService.gs', 'FundSyncService.gs']) {
+      vm.runInContext(fs.readFileSync(file, 'utf8'), h.sandbox);
+    }
+    const sheet = h.sandbox.SpreadsheetApp.openById().getSheetByName('NHAP_VAY');
+    sheet.getLastRow = () => count + 1;
+    sheet.getRange = (row, column, height) => {
+      assert.equal(row, 2);
+      assert.equal(height, 200);
+      return {
+        getValues: () => Array.from({ length: height }, () => [new Date(2026, 9, 1)]),
+        getDisplayValues: () => Array.from({ length: height }, (_, i) =>
+          ['S' + i, '01/10/2026', 'Vay', '', 'QA', '400', '', '', '', '', '', 'FALSE', '', ''])
+      };
+    };
+    const writes = [];
+    const proof = h.sandbox.FundSyncService.publishSmallLoanBook('2026', {
+      stamp: () => 'stable', sourceVersion: String, hash: String,
+      read: (...args) => h.service.readOverviewSourcePage('2026', ...args)
+    }, {
+      clean: String, nowISOString: () => '2026-10-01T00:00:00Z',
+      fromRows: loans => h.service.getFundLoanOverviewFromSnapshot({ month: '' }, { loans }),
+      upsertRows: (_, [row]) => writes.push(row.payload), writeSyncStatus() {}
+    });
+    if (count === 201) {
+      assert.equal(proof, null);
+      assert.equal(writes.length, 0);
+    } else {
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0].loans.length, 200);
+      assert.equal(writes[0].metrics.find(m => m.key === 'outstanding').value, 80000);
+    }
+  });
+}
+
+test('compact loan reads continue after 1200 rows and gaps, wide sheets retain the 200 row bound', () => {
+  const h = harness(false, true);
+  const sheet = h.sandbox.SpreadsheetApp.openById().getSheetByName('NHAP_VAY');
+  sheet.getLastRow = () => 1203;
+  sheet.getRange = (start, col, count) => ({
+    getDisplayValues: () => Array.from({ length: count }, (_, i) => {
+      const row = start + i;
+      return [2, 1201, 1202, 1203].includes(row)
+        ? ['L' + row, '05/12/2026', 'Vay', '', 'QA', String(row)]
+        : Array(14).fill('');
+    }),
+    getValues: () => Array.from({ length: count }, () => [new Date(2026, 11, 5)])
+  });
+  const read = (compactLoans, start = 2) => h.service.readOverviewSourcePage('2026', 'loans', start, 200, { compactLoans });
+  assert.equal(read(false).nextRow, 202);
+  sheet.getLastColumn = () => 17;
+  assert.equal(read(true).nextRow, 202);
+  sheet.getLastColumn = () => 16;
+  const page = read(true);
+  assert.equal(page.nextRow, 1202);
+  const last = read(true, page.nextRow);
+  assert.equal(last.nextRow, 0);
+  assert.deepEqual([...page.rows, ...last.rows].map(r => [r.rowIndex, r.amount]), [[2,2],[1201,1201],[1202,1202],[1203,1203]]);
+});
+
+function compactOverview() {
+  const h = harness();
+  vm.runInContext(fs.readFileSync('FundOverviewSnapshotService.gs', 'utf8'), h.sandbox);
+  const service = h.sandbox.FundOverviewSnapshotService;
+  const cache = new Map(), reads = [], gets = [];
+  let revision = 1, id = 0;
+  const context = {
+    uuid: () => String(++id), stamp: () => '2026|' + revision, sourceVersion: String,
+    hash: raw => require('node:crypto').createHash('sha256').update(raw).digest('hex'),
+    cache: {
+      putAll: entries => Object.entries(entries).forEach(([k, v]) => cache.set(k, v)),
+      getAll: keys => { gets.push(keys.length); return Object.fromEntries(keys.map(k => [k, cache.get(k)])); }
+    },
+    readCapturedTransactions: () => {
+      const rows = [];
+      for (let row = 2; row;) {
+        const page = h.service.readOverviewSourcePage('2026', 'transactions', row, 200);
+        rows.push(...page.rows);
+        row = page.nextRow;
+      }
+      return rows;
+    },
+    read: (part, row, limit) => {
+      reads.push([part, row]);
+      return h.service.readOverviewSourcePage('2026', part, row, limit);
+    },
+    canContinueCapture: () => true
+  };
+  const item = {}, first = service.start(item, context);
+  return { ...h, item, context, reads, gets, cache, change: () => revision++,
+    run: (task = first) => service.run(task, item, context).added[0],
+    load: () => service.load(item, context) };
+}
+
+test('compact overview joins bounded reads, verifies cached blocks once and preserves financial results', () => {
+  const h = compactOverview();
+  assert.equal(h.run(), undefined);
+  assert.deepEqual(h.reads, [['loans', 2], ['settings', 2]]);
+  const snapshot = h.load();
+  assert.equal(h.gets.length, 1);
+  assert.equal(snapshot.transactions.length, 9);
+  assert.equal(snapshot.loans.length, 7);
+  assert.equal(snapshot.transactions[0].dateObj.getFullYear(), 2026);
+  assert.deepEqual(Array.from(h.service.getFundOverviewFromSnapshot({month:'2026-09'}, snapshot).metrics, m=>m.value),
+    [1000, 280, 55, 225, 1225, 1225]);
+  h.cache.delete([...h.cache.keys()][0]);
+  assert.equal(h.load(), null);
+});
+
+for (const part of ['loans', 'settings']) {
+  test('compact capture discards changed source while reading ' + part, () => {
+    const h = compactOverview(), read = h.context.read;
+    h.context.read = (...args) => { const page = read(...args); if (args[0] === part) h.change(); return page; };
+    assert.deepEqual(Array.from(h.run()), ['fundCapture','transactions',2]);
+    assert.equal(h.item.fundCapture.ready, false);
+    assert.equal(h.load(), null);
+    assert.equal(h.reads.length, part === 'loans' ? 1 : 2);
+  });
+  test('compact retry after failure in ' + part + ' never duplicates an earlier block', () => {
+    const h = compactOverview(), read = h.context.read;
+    h.context.read = (...args) => { if (args[0] === part) throw Error('read failed'); return read(...args); };
+    assert.throws(() => h.run(), /read failed/);
+    assert.equal(h.item.fundCapture.counts.transactions, 0);
+    h.context.read = read;
+    assert.equal(h.run(), undefined);
+    assert.equal(h.load().transactions.length, 9);
+    assert.equal(h.load().loans.length, 7);
+  });
+}
+
+test('compact capture yields the exact loan cursor when there is a second page', () => {
+  const h = compactOverview(), read = h.context.read;
+  h.context.read = (part,row,limit) => part === 'loans' && row===2 ?
+    {rows:[{amount:1}], nextRow:3} : read(part,row,limit);
+  const second = h.run();
+  assert.deepEqual(Array.from(second), ['fundCapture','loans',3]);
+  assert.equal(h.load(), null);
+  const settings = h.run(second);
+  assert.deepEqual(Array.from(settings), ['fundCapture','settings',2]);
+  h.run(settings);
+  assert.equal(h.load().loans.length, 7);
+});
+
+test('compact capture stops before settings if time runs short and never joins a new transaction scan', () => {
+  const h = compactOverview();
+  h.context.canContinueCapture = () => h.reads.length === 0;
+  assert.deepEqual(Array.from(h.run()), ['fundCapture','settings',2]);
+  assert.equal(h.load(), null);
+  const miss = compactOverview();
+  miss.context.readCapturedTransactions = () => null;
+  assert.deepEqual(Array.from(miss.run()), ['fundCapture','transactions',202]);
+  assert.deepEqual(miss.reads,[['transactions',2]]);
+});
+
+test('failed compact cache write keeps the durable cursor clean and retryable', () => {
+  const h = compactOverview(), put = h.context.cache.putAll;
+  h.context.cache.putAll = values => {
+    const first = Object.keys(values)[0];
+    put({[first]: values[first]});
+    throw Error('cache interrupted');
+  };
+  assert.throws(() => h.run(), /cache interrupted/);
+  assert.equal(h.item.fundCapture.ready, false);
+  assert.equal(h.item.fundCapture.counts.transactions, 0);
+  h.context.cache.putAll = put;
+  assert.equal(h.run(), undefined);
+  assert.equal(h.load().transactions.length, 9);
+  h.cache.set([...h.cache.keys()][0], 'corrupt');
+  assert.equal(h.load(), null);
+});
+
+test('large compact capture bounds cache writes and resumes loans separately', () => {
+  const h = compactOverview(), put = h.context.cache.putAll, sizes = [];
+  h.context.readCapturedTransactions = () => [{ content:'x'.repeat(128*16000) }];
+  h.context.cache.putAll = values => {sizes.push(Object.keys(values).length);put(values);};
+  const loans = h.run();
+  assert.deepEqual(sizes, [128, 1]);
+  assert.deepEqual(Array.from(loans), ['fundCapture','loans',2]);
+  assert.deepEqual(h.reads, []);
+  h.run(h.run(loans));
+  assert.equal(h.load().transactions[0].content.length, 128*16000);
 });

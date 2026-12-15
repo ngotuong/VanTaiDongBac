@@ -187,14 +187,21 @@ test('Fund cache eviction, corrupted chunks and source edits cannot produce a co
 });
 
 function timerHarness(options = {}) {
-  let now = 1000000; const p = new Map(); const notifications = []; const queued = [];
+  let now = 1000000; const p = new Map(); const notifications = []; const queued = []; const yielded = [];
   class ClockDate extends Date { constructor(...args) { super(...(args.length ? args : [now])); } }
   const sandbox = vm.createContext({ Date: ClockDate, console: { log() {} }, normalizeCleanValue_: (v) => String(v ?? '').trim(),
     APP_CONFIG: { spreadsheetId: 'sheet', year: '2026' }, PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => p.get(k), setProperty: (k, v) => p.set(k, v), deleteProperty: (k) => p.delete(k) }) },
     LockService: { getScriptLock: () => ({ tryLock: () => true, waitLock() {}, releaseLock() {} }) }, Utilities: { getUuid: () => crypto.randomUUID() },
     SupabaseSyncStatusRepository: { upsert() {} },
     // Preserve a sustained backlog without executing its native work in this scheduler test.
-    ManualReportRefreshQueueService: { enqueue: (scope, context) => { queued.push({ ...plain(scope), propertyKey: context.propertyKey }); return { queued: true }; }, getPending: () => options.priorityPending ? ({ pending: true, priority: true, notBefore: now + 30000 }) : ({}), claimNextDue: () => ({ claims: { transport: { pending: true }, fund: { pending: true } } }) },
+    ManualReportRefreshQueueService: {
+      enqueue: (scope, context) => { queued.push({ ...plain(scope), propertyKey: context.propertyKey }); return { queued: true }; },
+      getPending: () => options.priorityPending ? ({ pending: true, priority: true, notBefore: now + 30000 }) : ({}),
+      claimNextDue: () => options.priorityWorkDue
+        ? ({ due: true, key: 'transport', item: { leaseId: 'priority-lease', priority: true, full: true }, claims: { transport: { due: true, pending: true } }, nextPreferredKey: 'fund' })
+        : ({ claims: { transport: { pending: true }, fund: { pending: true } } }),
+      saveProgress: (item, context, delay) => { yielded.push({ item: plain(item), propertyKey: context.propertyKey, delay }); return { queued: true }; }
+    },
     NotificationPipelineService: { run: (ctx) => { if (Number(ctx.getProperty(ctx.nextAtKey) || 0) > now) return { checked: false };
       notifications.push(now); ctx.setProperty(ctx.nextAtKey, String(now + ctx.intervalMs)); return { checked: true, ok: true }; } },
     SpreadsheetApp: { openById: () => { throw Error('Unbounded legacy sweep must never run'); } }
@@ -202,7 +209,7 @@ function timerHarness(options = {}) {
   vm.runInContext(read('TripNotificationFreshnessService.gs'), sandbox);
   vm.runInContext(read('SupabaseService.gs'), sandbox);
   for (const key of ['SUPABASE_SOURCE_POLL_NEXT_AT', 'SUPABASE_REPORT_OUTPUT_POLL_NEXT_AT']) p.set(key + '_2026', String(now + 86400000));
-  return { p, queued, notifications, service: sandbox.SupabaseService, tick: () => sandbox.SupabaseService.syncRealtimeCache(), advance: (ms) => { now += ms; } };
+  return { p, queued, yielded, notifications, service: sandbox.SupabaseService, tick: () => sandbox.SupabaseService.syncRealtimeCache(), advance: (ms) => { now += ms; } };
 }
 
 test('hourly safety enqueues all Transport and Fund scopes in durable queues, including during sustained work', () => {
@@ -230,4 +237,15 @@ test('a settled trip notification edit is not starved by a priority report queue
   const result = h.tick();
   assert.equal(result.step, 'housekeeping:notifications');
   assert.equal(h.notifications.length, 1);
+});
+
+test('periodic notification work checkpoints a continuously due priority generation instead of being starved', () => {
+  const h = timerHarness({ priorityPending: true, priorityWorkDue: true });
+  const result = h.tick();
+  assert.equal(result.step, 'housekeeping:notifications');
+  assert.equal(result.deferredPriorityWork, 'transport');
+  assert.equal(h.notifications.length, 1);
+  assert.equal(h.yielded.length, 1);
+  assert.equal(h.yielded[0].delay, 0);
+  assert.match(h.yielded[0].propertyKey, /SUPABASE_PENDING_TRANSPORT_REPORT_SYNC_2026/);
 });

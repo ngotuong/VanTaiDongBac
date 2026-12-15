@@ -3,6 +3,16 @@ var SupabaseReportCacheRepository = (function () {
   var TABLE_NAME = 'report_bundles';
   var SOURCE_SHEET_NAMES = ['BC_TongQuan', 'BC_BangLuong', 'BC_TongHopXe', 'BC_TongHopDuAn'];
 
+  function beginRead(spreadsheetId, dataVersion) {
+    var result = SupabaseHttpClient.callRpc('begin_report_publication', {
+      p_spreadsheet_id: spreadsheetId,
+      p_source_data_version: String(dataVersion)
+    });
+    var token = Array.isArray(result) ? result[0] && result[0].read_token : result && result.read_token;
+    if (!token) throw new Error('Không tạo được read reservation cho publication.');
+    return String(token);
+  }
+
   function readDetailsMap(options) {
     var rows = SupabaseBundleRepository.readRows(TABLE_NAME, {
       spreadsheet_id: 'eq.' + options.spreadsheetId,
@@ -38,7 +48,8 @@ var SupabaseReportCacheRepository = (function () {
       cache_version: options.cacheVersion,
       source_data_version: options.dataVersion,
       details_hash: hashDetails(details),
-      synced_at: options.syncedAt
+      synced_at: options.syncedAt,
+      publication_read_token: options.readToken || null
     };
   }
 
@@ -66,6 +77,7 @@ var SupabaseReportCacheRepository = (function () {
   }
 
   return {
+    beginRead: beginRead,
     readDetailsMap: readDetailsMap,
     upsertBundle: upsertBundle,
     buildBundleRow: buildBundleRow,

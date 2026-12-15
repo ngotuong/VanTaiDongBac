@@ -24,6 +24,7 @@ function loadService(sheetRows) {
   const context = vm.createContext({
     SheetService: { getCatalogs: () => { throw new Error('Facade delegation is not used by readCatalogs tests.'); } },
     SheetReadService: {},
+    SpreadsheetApp: { DataValidationCriteria: { VALUE_IN_LIST: 'list', VALUE_IN_RANGE: 'range' } },
     ValidationService: { parseNumber: (value) => Number(value) || 0 }
   });
   new vm.Script(read('NormalizationUtils.gs'), { filename: 'NormalizationUtils.gs#catalog-test' }).runInContext(context);
@@ -84,6 +85,46 @@ test('catalog reader preserves the full baseline payload and active filters', ()
   assert.deepEqual(result.fuelSources, ['Quang Minh', 'Đổ ngoài']);
   assert.deepEqual(result.fuelPaymentSources, ['Quang Quân', 'Quỹ']);
   assert.deepEqual(result.nghiVanHanhTypes, ['Mỏ báo nghỉ']);
+});
+
+test('fallback options include late fuel sources and payments without reading other data columns', () => {
+  const rows = [[], ['Ngày', 'Tháng', 'Biển số', 'Nguồn dầu', '', '', '', 'Nguồn chi']];
+  for (let i = 3; i <= 2806; i++) rows.push(['', '', '', i === 850 ? ' Quang Quân ' : i === 2806 ? 'quang quân' : 'Quang Minh', '', '', '', i === 2806 ? ' Quỹ mới ' : 'Quỹ']);
+  const { service, ss } = loadService({ NL_Dau: rows });
+  const sheet = ss.getSheetByName('NL_Dau');
+  const original = sheet.getRange.bind(sheet), reads = [];
+  sheet.getRange = (...args) => { reads.push(args); return original(...args); };
+  const result = plain(service.readCatalogs(ss, 'dau'));
+  assert.deepEqual(result.fuelSources, ['Quang Minh', 'Quang Quân']);
+  assert.deepEqual(result.fuelPaymentSources, ['Quỹ', 'Quỹ mới']);
+  const dataReads = reads.filter(([row]) => row >= 3);
+  assert.ok(dataReads.length > 2);
+  for (const [, column, count, width] of dataReads) {
+    assert.ok([4, 8].includes(column)); assert.equal(width, 1); assert.ok(count <= 1000);
+  }
+  for (const column of [4, 8]) {
+    const covered = dataReads.filter((r) => r[1] === column).flatMap(([row, , count]) => Array.from({ length: count }, (_, i) => row + i));
+    assert.equal(covered.length, 2804); assert.equal(new Set(covered).size, 2804);
+    assert.equal(covered[0], 3); assert.equal(covered.at(-1), 2806);
+  }
+});
+
+for (const criteria of ['list', 'range']) test(`fuel options preserve authoritative validation ${criteria} including unused choices`, () => {
+  const rows = [[], ['Nguồn dầu'], ['Legacy'], ...Array.from({ length: 900 }, () => ['Historical'])];
+  const { service, ss } = loadService({ NL_Dau: rows });
+  const sheet = ss.getSheetByName('NL_Dau'), original = sheet.getRange.bind(sheet), dataReads = [];
+  sheet.getRange = (...args) => {
+    const range = original(...args);
+    if (args[0] >= 3) {
+      dataReads.push(args);
+      range.getDataValidations = () => [[{ getCriteriaType: () => criteria, getCriteriaValues: () => criteria === 'list'
+        ? [[' Quang Quân ', 'Quang Minh', 'quang quân', '']]
+        : [{ getDisplayValues: () => [[' Quang Quân '], ['Quang Minh'], ['quang quân'], ['']] }] }]];
+    }
+    return range;
+  };
+  assert.deepEqual(plain(service.readCatalogs(ss, 'dau')).fuelSources, ['Quang Quân', 'Quang Minh']);
+  assert.equal(dataReads.length, 1, 'validation is authoritative; historical fallback must not be merged');
 });
 
 test('catalog form needs remain narrow and unknown forms fall back to the full set', () => {

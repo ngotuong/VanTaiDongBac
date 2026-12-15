@@ -28,6 +28,8 @@ Next Report đọc qua server boundary trong `next-shell/lib/report-server.ts`. 
 | `generation_id` | `text` | Không với row legacy | Generation foreground đã publish cặp Dashboard/report. Được thêm ở migration `024`. |
 | `published_at` | `timestamptz` | Không với row legacy | Mốc publish nguyên tử của cặp. Được thêm ở migration `024`. |
 | `publication_id` | `bigint` | Không với row legacy | Con trỏ metadata invalidation server-only. Được thêm ở migration `024`. |
+| `publication_read_token` | `uuid` | Có cho write mới sau `028` | Reservation DB cấp trước khi đọc payload, gắn exact workbook/version. Trạng thái live/runtime tương thích xem context. |
+| `publication_read_order` | `bigint` | Có sau `028` | DB suy ra từ reservation; row lịch sử mặc định 0, caller không tự cấp thứ tự. |
 | `synced_at` | `timestamptz` | Có | Thời điểm Apps Script sync sang Supabase. |
 | `created_at` | `timestamptz` | Có | Thời điểm tạo row. |
 | `updated_at` | `timestamptz` | Có | Thời điểm cập nhật row gần nhất. |
@@ -44,11 +46,19 @@ Quan hệ:
 RLS:
 
 - Bật Row Level Security.
-- Migration `008` thu hồi quyền `anon`; `authenticated` chỉ SELECT khi `is_active_app_user()`. Runtime browser dùng API có session/RBAC; Next server dùng service role.
+- Migration `008` từng cho `authenticated` SELECT theo `is_active_app_user()`; migration `024` đã gỡ policy này và thu hồi mọi quyền của `anon`/`authenticated` trên `report_bundles`. Browser hiện dùng API có session/RBAC; Next server dùng service role.
 - Không cấp quyền ghi cho frontend.
 - Apps Script dùng service role key để upsert dữ liệu.
 
+Quyền tối thiểu của application service trên bảng này là SELECT/INSERT/UPDATE; queue generation và publication invalidation ghi qua RPC `SECURITY DEFINER`, service chỉ cần SELECT trực tiếp. Đây là contract đề xuất thu hẹp quyền; ACL live và trạng thái áp dụng correction do context sở hữu. Khi audit phải đọc ACL catalog đầy đủ, gồm `MAINTAIN`, grant option, PUBLIC và role membership; default ACL rộng có thể để lại quyền không được các lệnh revoke I/U/D loại bỏ.
+
 Migration `010_report_cache_cutover_foundation.sql` không tạo bảng cache thứ hai. Nó giữ nguyên khóa chính trên để mỗi workbook/tháng chỉ có một row JSON, đồng thời thêm metadata cần cho dual-run và parity. Các row cũ được giữ nguyên; ba cột mới nullable cho đến khi E1.2 bắt đầu ghi metadata.
+
+Migration `028_report_publication_ordering.sql` thêm ledger `report_publication_reads`: UUID `read_token`, identity `read_order`, `spreadsheet_id`, `source_data_version`, `created_at`. RLS/server-only; service role chỉ SELECT và reserve qua RPC, không direct insert/update/delete hoặc lấy sequence. Invalidation thêm `publication_read_token`; guard kiểm ordering/identity ở mọi upsert. Không backfill payload hoặc sửa row lịch sử. Contract/compatibility/retention tại [cache contract](docs/contracts/CACHE_AND_QUEUE_CONTRACTS.md); migration live do context sở hữu.
+
+Migration `029_report_publication_maintenance.sql` thêm `report_publication_control(singleton,paused,epoch,reason,updated_at)`, bootstrap đóng; thêm `publication_epoch` cho reservation (lịch sử0). Owner-only setter kiểm expected epoch; service chỉ SELECT control. Guard/reserve dùng SHARE lock và exact epoch, chặn mọi đường publication report sau pause/resume.029 cũng thu hồi13 quyền service dư trên report/queue/invalidation đã đối soát, không đụng ACL Quỹ/default ACL. Trạng thái đóng/mở chỉ đổi trong window được duyệt; không áp dụng candidate này từ một yêu cầu audit chỉ đọc.
+
+Migration `030_producer_dispatch_intent.sql` thêm RPC service-only `enqueue_sync_generation_for_dispatch(jsonb)`: bounded metadata Transport EDIT, atomic enqueue + dispatch intent, exact-scope coalescing; không tạo table/payload, không sweep row lịch sử. Migration `031_dispatch_scope_isolation.sql` sửa RPC request dispatch cũ để không supersede row khác queue/source/month/row, giữ owned lease và serialize theo cùng scope lock với030.031 không sửa030; registration history cùng transaction DDL. Hai migration chỉ được áp dụng vào môi trường/checkpoint đã phê duyệt; live state xem context.
 
 ## Luồng đồng bộ
 
@@ -121,7 +131,7 @@ Timeline bền vững theo generation để đo SLA `signal → queued → claim
 
 Bảng bật RLS, không có browser policy, revoke toàn bộ quyền `public`/`anon`/`authenticated` và chỉ cấp `service_role`. Runtime batch event trong invocation và flush best-effort một lần; lỗi telemetry không được làm fail hoặc replay business publication. Trạng thái apply/live thuộc `PROJECT_CONTEXT.md`.
 
-### `public.sync_generations` (migrations `022`–`026`; `026` hiện là candidate local)
+### `public.sync_generations` (migrations `022`–`026`; trạng thái object/history xem PROJECT_CONTEXT)
 
 Outbox metadata bền vững cho đường foreground tương lai. Một generation có thể có row phase `signal` từ installable trigger và row phase legacy queue cùng `generation_id`, nhờ đó D2 đối chiếu được scope producer với scope queue mà không bật publication.
 
@@ -135,7 +145,7 @@ Invariant bảo mật:
 - producer shadow chỉ chạy khi `SYNC_GENERATION_SHADOW_ENABLED=true`, mặc định false; lỗi shadow không làm mất legacy durable signal/queue;
 - producer không đọc `e.value`; worker tương lai phải đọc canonical current source bằng exact workbook resolution/`openById`.
 
-D5B bổ sung admission ở Apps Script trước RPC: chỉ Vận tải, non-structural và exact row scope mà foreground worker hỗ trợ mới được ghi. Migration `026` candidate thêm terminal status `quarantined`, `quarantined_at`, audit reason/batch key và RPC `quarantine_sync_generations`. RPC bắt buộc exact unique event keys, chỉ terminalize row `pending` chưa dispatch/attempt/lease, giữ nguyên metadata và không delete hoặc retry. Browser không có quyền RPC; service role vẫn không có direct update/delete table. Migration chưa live cho tới checkpoint apply riêng.
+D5B bổ sung admission ở Apps Script trước RPC: chỉ Vận tải, non-structural và exact row scope mà foreground worker hỗ trợ mới được ghi. Migration `026` thêm terminal status `quarantined`, `quarantined_at`, audit reason/batch key và RPC `quarantine_sync_generations`. RPC bắt buộc exact unique event keys, chỉ terminalize row `pending` chưa dispatch/attempt/lease, giữ nguyên metadata và không delete hoặc retry. Browser không có quyền RPC; service role vẫn không có direct update/delete table. Trạng thái triển khai và migration history do PROJECT_CONTEXT sở hữu; không replay migration chỉ để lấp gap journal.
 
 Trạng thái apply/live và rollout thuộc `PROJECT_CONTEXT.md`. Migration additive được giữ khi rollback runtime; correction schema dùng migration mới.
 

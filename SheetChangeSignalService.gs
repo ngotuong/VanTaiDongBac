@@ -37,6 +37,19 @@ var SheetChangeSignalService = (function () {
     var type = String(event && event.changeType || 'EDIT').toUpperCase();
     if (/Change$/.test(handler) && type === 'EDIT') return { ok: true, skipped: true, reason: 'Handled by onEdit.' };
     var scope = editScope_(event && event.range);
+    var durableId = '', durableError = null;
+    if (context.recordDurableEvent) {
+      try {
+        durableId = context.createUuid();
+        context.recordDurableEvent({ id: durableId, at: context.nowMillis(), eventType: type,
+          scope: scope, oldValue: event && event.oldValue,
+          column: event && event.range && event.range.getColumn ? event.range.getColumn() : 0 });
+      } catch (error) {
+        // Retain the legacy signal as a conservative fallback when possible,
+        // while still surfacing failed durable admission to the trigger log.
+        durableId = ''; durableError = error;
+      }
+    }
     var previous = parse_(context.getProperty(key_(module, context)));
     var consumed = context.getProperty(key_(module, context) + '_CONSUMED');
     var pendingPrevious = previous.token && String(previous.token) !== String(consumed || '');
@@ -50,7 +63,7 @@ var SheetChangeSignalService = (function () {
       ? previous.scopes.slice() : [];
     if (type === 'EDIT' && scope) scopes.push(scope);
     if (scopes.length > 50) scopes = scopes.slice(scopes.length - 50);
-    var token = context.createUuid();
+    var token = durableId || context.createUuid();
     var signal = {
       token: token,
       eventType: eventTypes.length === 1 ? eventTypes[0] : 'CHANGE',
@@ -58,7 +71,9 @@ var SheetChangeSignalService = (function () {
       scopes: scopes,
       at: context.nowMillis()
     };
+    if (durableId) signal.fundEventRecorded = true;
     context.setProperty(key_(module, context), JSON.stringify(signal));
+    if (durableError) throw durableError;
     if (context.recordGeneration) {
       try {
         context.recordGeneration(signal);

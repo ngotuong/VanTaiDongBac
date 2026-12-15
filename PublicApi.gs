@@ -95,7 +95,7 @@ function updateFundTransaction(year, rowIndex, transaction) {
 }
 
 function deleteFundTransaction(year, rowIndex, expectedTransaction) {
-  return withFundSync_(year, {}, function () {
+  return withFundSync_(year, { transaction: expectedTransaction || {}, transportDownstream: true }, function () {
     return FundService.deleteFundTransaction(year, rowIndex, expectedTransaction);
   });
 }
@@ -552,7 +552,7 @@ function invokeApi(method, action, params, bodyData) {
       return withSheetRowSync_(safeBody.sheetName, function () { return EntryService.deleteSheetRow(safeBody.sheetName, safeBody.rowIndex, safeBody.columnsToClear); });
     }
     if (action === 'updateFundTransaction') return withFundSync_(safeBody.year, { transaction: safeBody.transaction }, function () { return FundService.updateFundTransaction(safeBody.year, safeBody.rowIndex, safeBody.transaction); });
-    if (action === 'deleteFundTransaction') return withFundSync_(safeBody.year, {}, function () { return FundService.deleteFundTransaction(safeBody.year, safeBody.rowIndex, safeBody.expectedTransaction || {}); });
+    if (action === 'deleteFundTransaction') return withFundSync_(safeBody.year, { transaction: safeBody.expectedTransaction || {}, transportDownstream: true }, function () { return FundService.deleteFundTransaction(safeBody.year, safeBody.rowIndex, safeBody.expectedTransaction || {}); });
     if (action === 'addFundTransaction') return withFundSync_(safeBody.year, { transaction: safeBody.transaction }, function () { return FundService.addFundTransaction(safeBody.year, safeBody.transaction); });
     if (action === 'addFundTransactions') {
       if ((safeBody.useQueue === true || safeBody.useQueue === 'true') && SupabaseService.shouldQueueFundTransactions()) {
@@ -583,8 +583,19 @@ function withFundSync_(year, syncContext, fn) {
     syncContext = {};
   }
   var result = fn();
+  if (!result || result.ok === false) return result;
   if (result && typeof result === 'object') {
     result.supabaseSync = { ok: true, deferred: true, handler: 'syncRealtimeCache' };
+    if (typeof SupabaseService !== 'undefined' && SupabaseService.requestFundRefreshAfterWrite) {
+      try {
+        var refresh = SupabaseService.requestFundRefreshAfterWrite(year, syncContext || {});
+        if (!refresh.disabled) result.supabaseSync = refresh;
+      } catch (error) {
+        // The source committed. A cache/metadata error must not replay a write.
+        result.supabaseSync = { ok: false, deferred: true, sourceCommitted: true,
+          error: 'Không ghi được yêu cầu làm mới cache Quỹ; cần kiểm tra đồng bộ.' };
+      }
+    }
   }
   return result;
 }

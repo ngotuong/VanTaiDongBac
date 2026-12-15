@@ -33,9 +33,10 @@ function loadFund(rows, options = {}) {
         getValues() {
           if (row === 2 && column === 2 && width === 1) return rawDates;
           if (row === 2 && column === 1 && width === 1) return displayRows.map((item) => [item[0]]);
-          if (row === 1 && column === 2) return [['']];
+          if (row === 1 && column === 2) return [['Ngày'], ...rawDates];
           return Array.from({ length: height || 1 }, (_, i) => Array.from({ length: width || 1 }, (_, j) => rawRows[row - 2 + i]?.[column - 1 + j] ?? ''));
         },
+        getFormulas: () => Array.from({ length: height || 1 }, () => Array(width || 1).fill('')),
         getFormula: () => options.missingFilter ? '' : '=ARRAYFORMULA(A2:A)',
         getNote: () => notes[row - 2] || '',
         setValues: (value) => {
@@ -49,7 +50,7 @@ function loadFund(rows, options = {}) {
         setNumberFormat: (value) => calls.push(['format', key, value]),
         setFormula: (value) => calls.push(['formula', key, value]),
         clearContent: () => calls.push(['clear', key]),
-        getNotes: () => notes.slice(0, height || 1).map((value) => [value || '']),
+        getNotes: () => Array.from({length: height || 1}, (_,i) => [notes[row-2+i] || '']),
         setNote: (value) => { notes[row - 2] = value; calls.push(['note', key, value]); }
       };
     }
@@ -74,6 +75,20 @@ function loadFund(rows, options = {}) {
     FundCatalogRepository: {}, FundCatalogService: {}, FundTransactionRepository: {}, FundTransactionService: {},
     console: { warn() {} }
   });
+  if (options.gate) {
+    sandbox.FundWriteGate = {
+      acquire: () => { calls.push(['gate']); return options.busy ? '' : 'qa-owner'; },
+      release: id => calls.push(['release', id])
+    };
+    sandbox.Session = { getScriptTimeZone: () => 'Asia/Saigon' };
+    const open = sandbox.SpreadsheetApp.openById;
+    sandbox.SpreadsheetApp.openById = id => ({ ...open(id), getSpreadsheetTimeZone: () => 'Asia/Ho_Chi_Minh' });
+    sandbox.Utilities.formatDate = (date, tz, pattern) => pattern === 'Z' ? '+0700' : format(date, pattern);
+    sandbox.LockService.getScriptLock = () => ({
+      tryLock: () => { calls.push(['lock']); return true; }, releaseLock: () => calls.push(['unlock'])
+    });
+    new vm.Script(read('FundWriteCoordinator.gs')).runInContext(sandbox);
+  }
   new vm.Script(read('NormalizationUtils.gs')).runInContext(sandbox);
   new vm.Script(read('FundWriteIntentRepository.gs')).runInContext(sandbox);
   new vm.Script(read('FundLoanRepository.gs')).runInContext(sandbox);
@@ -86,6 +101,20 @@ function loan(code, date, type, partner, amount, extras = {}) {
   return { rawDate: new Date(`${date}T00:00:00`), values: [code, date.split('-').reverse().join('/'), type, extras.method || '', partner,
     String(amount), String(extras.termMonths || ''), String(extras.annualRate || ''), String(extras.interestPeriodMonths || ''), extras.firstInterestDate || '', extras.content || '', extras.nonFund ? 'TRUE' : 'FALSE'] };
 }
+
+test('paged shared loan snapshot matches direct reads across historical/current periods and orphan settlement', () => {
+  const rows = [loan('L1', '2026-05-01', 'Vay', 'A', 1000),
+    loan('L1', '2026-06-01', 'Trả nợ', 'A', 400), loan('L1', '2026-06-15', 'Trả lãi', 'A', 50),
+    loan('ORPHAN', '2026-07-01', 'Trả nợ', 'A', 600), loan('L2', '2026-07-01', 'Vay', 'B', 700, { nonFund: true })];
+  const h = loadFund(rows), source = h.service.readOverviewSourcePage('2026', 'loans', 2, 200).rows;
+  const before = JSON.stringify(source);
+  for (const filter of [{}, { month: '2026-05' }, { month: '2026-06' }, { month: '2026-07' }, { startDate: '2026-06-01', endDate: '2026-06-30' }]) {
+    const shared = h.service.getFundLoanOverviewFromSnapshot(filter, { loans: source });
+    const direct = loadFund(rows).service.getFundLoanOverview('2026', filter);
+    assert.deepEqual(JSON.parse(JSON.stringify(shared)), JSON.parse(JSON.stringify(direct)));
+  }
+  assert.equal(JSON.stringify(source), before, 'reconciliation must not mutate the shared source');
+});
 
 test('loan overview preserves exact reconciliation, partial settlement, interest, and current totals', () => {
   const rows = [loan('L1', '2026-05-01', 'Vay', 'A', 1000), loan('L1', '2026-06-01', 'Trả nợ', 'A', 400),
@@ -274,4 +303,68 @@ test('R8 refuses a missing loan filter root without clearing or restoring any wo
   const app=loadFund([],{empty:true,missingFilter:true});
   assert.throws(()=>app.service.addFundLoan('2026',{date:'2026-07-11',partner:'Bank',amount:1}),/migration/);
   assert.equal(app.calls.some(call=>['values','clear','formula'].includes(call[0])),false);
+});
+
+test('web loan append stops on a partial Sheet row or another writer’s reservation', () => {
+  for (const partial of ['code', 'note', 'formula']) {
+    const app = loadFund([], { empty: true });
+    const get = app.sheet.getRange;
+    app.sheet.getRange = (...args) => {
+      const range = get(...args);
+      if (args[0] === 2 && args[1] === 1) {
+        if (partial === 'note') range.getNotes = () => [['reserved']];
+        if (args[3] === 12 && partial === 'code') range.getValues = () => [['KEEP']];
+        if (args[3] === 12 && partial === 'formula') range.getFormulas = () => [['=""']];
+      }
+      return range;
+    };
+    assert.throws(() => app.service.addFundLoan('2026', { date: '2026-07-11', partner: 'Bank', amount: 1000 }), /REQUIRES_RECONCILIATION/);
+    assert.equal(app.calls.some(c => ['values', 'clear', 'note'].includes(c[0])), false);
+  }
+});
+
+test('gated web job writes once, flushes under ownership and releases on replay', () => {
+  const app = loadFund([], { gate: true });
+  const create = () => app.service.addFundLoan('2026', {date:'2026-07-11', partner:'Bank', amount:90}, {jobId:'gate-qa-1'});
+  assert.equal(create().ok, true);
+  assert.equal(create().idempotentReplay, true);
+  assert.equal(app.calls.filter(([op])=>op==='values').length,1);
+  const actions = app.calls.map(([op]) => op);
+  assert(actions.indexOf('gate') < actions.indexOf('values'));
+  assert.equal(actions.filter(op => op === 'release').length,2);
+  for (const [i, op] of actions.entries()) if (op === 'release') {
+    assert.equal(actions[i-1],'flush');
+    assert.equal(actions[i+1],'unlock');
+    assert.equal(app.calls[i][1],'qa-owner');
+  }
+});
+
+test('busy shared gate rejects the web job before preparing markers or writing cells', () => {
+  const app = loadFund([], { gate:true, busy:true });
+  assert.throws(() => app.service.addFundLoan('2026', {date:'2026-07-11', partner:'Bank', amount:90}, {jobId:'gate-qa-2'}), /Chưa ghi/);
+  assert.deepEqual(app.calls.map(([op]) => op), ['lock','gate','unlock']);
+});
+
+test('invalid loan amounts must not become zero in either direct or paged reports', () => {
+  for (const value of ['QA', '#REF!', '#N/A', 'Infinity', '1.2.3', '0xFF', '₫']) {
+    const { service } = loadFund([loan('L1', '2026-05-01', 'Vay', 'A', 1000),
+      loan('L1', '2026-06-01', 'Trả nợ', 'A', value)]);
+    assert.throws(() => service.getFundLoanOverview('2026', { forceRefresh: true }), /NHAP_VAY!F3/);
+    assert.throws(() => service.readOverviewSourcePage('2026', 'loans', 2, 200), /NHAP_VAY!F3/);
+  }
+});
+
+test('loan amount validation preserves Vietnamese formatting and zero', () => {
+  for (const [value, expected] of [['₫1.230.000', 1230000], ['1.230.000 ₫', 1230000], ['1.234,50 đ', 1234.5], ['0', 0]]) {
+    const { service } = loadFund([loan('L1', '2026-05-01', 'Vay', 'A', value)]);
+    assert.equal(service.readOverviewSourcePage('2026', 'loans', 2, 200).rows[0].amount, expected);
+    assert.equal(service.getFundLoanOverview('2026', { forceRefresh: true }).recentRows[0].amount, expected);
+  }
+});
+
+test('invalid existing payment stops another payment before any append', () => {
+  const h = loadFund([loan('L1', '2026-05-01', 'Vay', 'A', 1000), loan('L1', '2026-06-01', 'Trả nợ', 'A', 'QA')]);
+  assert.throws(() => h.service.addFundLoanPayment('2026',
+    { date: '2026-07-11', code: 'L1', type: 'Trả nợ', partner: 'A', amount: 10 }), /NHAP_VAY!F3/);
+  assert.equal(h.calls.some(([name]) => ['values', 'note', 'clear'].includes(name)), false);
 });

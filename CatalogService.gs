@@ -220,11 +220,19 @@ var CatalogService = (function () {
     });
     if (column < 1) return [];
     var startRow = headerRow + 1;
-    var rowCount = Math.max(1, Math.min(Math.max(sheet.getLastRow(), startRow) - startRow + 1, 500));
+    var lastRow = Math.max(sheet.getLastRow(), startRow);
+    var rowCount = Math.min(lastRow - startRow + 1, 500);
     var range = sheet.getRange(startRow, column, rowCount, 1);
     var validationValues = validationOptions_(range);
     if (validationValues.length) return validationValues;
-    return uniqueStrings_(range.getDisplayValues().map(function (row) { return row[0]; }));
+    // Validation remains authoritative. Without it, a source first used after
+    // row 502 must still be available; read only this column in bounded batches.
+    var values = range.getDisplayValues().map(function (row) { return row[0]; });
+    for (var nextRow = startRow + rowCount; nextRow <= lastRow; nextRow += 1000) {
+      values = uniqueStrings_(values.concat(sheet.getRange(nextRow, column,
+        Math.min(1000, lastRow - nextRow + 1), 1).getDisplayValues().map(function (row) { return row[0]; })));
+    }
+    return uniqueStrings_(values);
   }
 
   function normalizeCatalogHeader_(value) {

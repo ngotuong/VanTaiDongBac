@@ -13,6 +13,7 @@ export type PayrollExplanationViewModel = {
     vehicle: string; operationsGroup: string; type: string; trips: string; rate: string; salary: string; kpi: string;
     dailyStatus: { label: string; tone: 'matched' | 'needs_review' | 'not_applicable' };
     rateBasis: null | Array<{ label: string; value: string }>;
+    rateBasisHelp: string;
     breakdown: null | Array<{ label: string; days: string; trips: string; rate: string; salary: string; tone?: 'total' }>;
     dailyEvidence: Array<{
       date: string; driverCount: string; type: string; individualTrips: string; vehicleTrips: string;
@@ -39,7 +40,7 @@ export type PayrollExplanationViewModel = {
 const MONEY = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 0 });
 const NUMBER = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 2 });
 
-function money(value: number) { return `${MONEY.format(Number(value || 0))} đ`; }
+function money(value: number | null | undefined) { return value == null ? 'Chưa xác định' : `${MONEY.format(Number(value || 0))} đ`; }
 function number(value: number) { return NUMBER.format(Number(value || 0)); }
 
 function dateLabel(value: string) {
@@ -47,6 +48,11 @@ function dateLabel(value: string) {
   const date = new Date(value);
   if (!Number.isNaN(date.getTime()) && /^\d{4}-\d{2}-\d{2}T/.test(value)) return date.toLocaleDateString('vi-VN');
   return value;
+}
+
+function modeDateLabel(value: string) {
+  const calendar = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return calendar ? `${calendar[3]}/${calendar[2]}/${calendar[1]}` : dateLabel(value);
 }
 
 function fieldLabel(value: string) {
@@ -119,14 +125,29 @@ export function payrollExplanationView(explanation: PayrollExplanation, now = ne
     ? `Tạm tính đến ${Number.isNaN(synced.getTime()) ? explanation.syncedAt : synced.toLocaleString('vi-VN')}`
     : 'Kỳ đã qua';
   const sourceRoleEvidence = explanation.roleEvidence;
+  const salaryMode = sourceRoleEvidence?.salaryMode;
+  const modeHelp = !salaryMode ? '' : salaryMode.status !== 'applied'
+    ? ' Chưa xác định chế độ lương: cần đối soát tên nhân sự và khoảng hiệu lực. Các số tính được bên dưới chưa phải số thực hưởng.'
+    : ` Chế độ ${salaryMode.name}, hiệu lực ${modeDateLabel(salaryMode.effectiveFrom)} – ${modeDateLabel(salaryMode.effectiveTo)}. ${salaryMode.name === 'Lương khoán' ? 'Không cộng KPI và thưởng tuyển vào lương.' : 'Chỉ cộng thưởng tuyển vào lương; KPI tính được không cộng vào lương.'} Chế độ giao với kỳ được áp dụng cho thưởng cả tháng theo công thức nguồn.`;
   const compactRoleOnly = sourceRoleEvidence?.kind === 'manager' || sourceRoleEvidence?.kind === 'recruiter';
   const roleEvidence = sourceRoleEvidence ? {
     kind: sourceRoleEvidence.kind,
-    title: sourceRoleEvidence.kind === 'manager' ? 'Căn cứ thưởng quản lý' : 'Căn cứ thưởng tuyển người',
-    help: sourceRoleEvidence.kind === 'manager'
-      ? `Thưởng KPI lấy theo bậc đang hiệu lực của từng dự án. Khi xe điều động, phần kế thừa được lấy nguyên từ XL_ThuongQuanLy và đối chiếu SYS_AggThuongQLNhanSu. Thưởng tuyển người phân bổ theo ${sourceRoleEvidence.recruitmentRule.daysInMonth} ngày của tháng.`
-      : `Thưởng tuyển người theo lịch sử nhân sự đủ điều kiện: ${money(sourceRoleEvidence.recruitmentRule.amountPerMonth)}/người/tháng, phân bổ theo ${sourceRoleEvidence.recruitmentRule.daysInMonth} ngày của tháng. Tổng tháng làm tròn đến 1.000 đ và đối chiếu SYS_AggThuongTuyen.`,
-    summary: sourceRoleEvidence.kind === 'manager' ? [
+    title: salaryMode ? 'Căn cứ thưởng theo chế độ lương' : sourceRoleEvidence.kind === 'manager' ? 'Căn cứ thưởng quản lý' : 'Căn cứ thưởng tuyển người',
+    help: (sourceRoleEvidence.kind === 'manager'
+      ? `Thưởng KPI lấy theo bậc đang hiệu lực của từng dự án. Khi xe điều động, phần kế thừa được lấy nguyên từ XL_ThuongQuanLy và đối chiếu SYS_AggThuongQLNhanSu. Thưởng tuyển người phân bổ theo ${sourceRoleEvidence.recruitmentRule.daysInMonth} ngày của tháng; người tuyển nội bộ chỉ hưởng trong các đợt còn làm việc.`
+      : `Thưởng tuyển người theo lịch sử nhân sự đủ điều kiện: ${money(sourceRoleEvidence.recruitmentRule.amountPerMonth)}/người/tháng, phân bổ theo ${sourceRoleEvidence.recruitmentRule.daysInMonth} ngày của tháng. Người tuyển nội bộ chỉ hưởng trong các đợt còn làm việc. Tổng tháng làm tròn đến 1.000 đ và đối chiếu SYS_AggThuongTuyen.`) + modeHelp,
+    summary: salaryMode ? [
+      { label: 'Chế độ lương', value: salaryMode.status === 'applied' ? salaryMode.name : 'Chưa xác định' },
+      ...(sourceRoleEvidence.kind === 'manager' ? [
+        { label: 'KPI tính được', value: money(sourceRoleEvidence.managementBonusTotal) },
+        { label: 'KPI cộng vào lương', value: money(sourceRoleEvidence.payableManagementBonusTotal) }
+      ] : []),
+      { label: 'Thưởng tuyển tính được', value: money(sourceRoleEvidence.recruitmentBonusTotal) },
+      { label: 'Thưởng tuyển cộng vào lương', value: money(sourceRoleEvidence.payableRecruitmentBonusTotal) },
+      { label: 'Đã giải thích', value: money(sourceRoleEvidence.explainedRewardTotal), tone: 'positive' as const },
+      { label: 'Thưởng trên bảng lương', value: money(sourceRoleEvidence.reportedReward), tone: 'positive' as const },
+      { label: 'Chênh lệch', value: money(sourceRoleEvidence.otherReward), tone: sourceRoleEvidence.otherReward ? 'negative' as const : 'normal' as const }
+    ] : sourceRoleEvidence.kind === 'manager' ? [
       { label: 'Thưởng KPI gốc', value: money(sourceRoleEvidence.managementBonusBeforeInheritanceTotal), tone: 'positive' as const },
       { label: 'Điều chỉnh kế thừa KPI', value: money(sourceRoleEvidence.inheritanceAdjustmentTotal), tone: sourceRoleEvidence.inheritanceAdjustmentTotal ? 'positive' as const : 'normal' as const },
       { label: 'Thưởng KPI sau kế thừa', value: money(sourceRoleEvidence.managementBonusTotal), tone: 'positive' as const },
@@ -135,7 +156,7 @@ export function payrollExplanationView(explanation: PayrollExplanation, now = ne
       { label: 'Thưởng trên bảng lương', value: money(sourceRoleEvidence.reportedReward), tone: 'positive' as const },
       { label: 'Chênh lệch', value: money(sourceRoleEvidence.otherReward), tone: sourceRoleEvidence.otherReward ? 'negative' as const : 'normal' as const }
     ] : [
-      { label: 'Người tạo thưởng', value: `${sourceRoleEvidence.recruitedPeople.length} người` },
+      { label: 'Người tạo thưởng', value: `${new Set(sourceRoleEvidence.recruitedPeople.map(row => row.employeeName.trim())).size} người` },
       { label: 'Thưởng tuyển đã giải thích', value: money(sourceRoleEvidence.recruitmentBonusTotal), tone: 'positive' as const },
       { label: 'Thưởng trên bảng lương', value: money(sourceRoleEvidence.reportedReward), tone: 'positive' as const },
       { label: 'Thưởng khác', value: money(sourceRoleEvidence.otherReward), tone: 'normal' as const }
@@ -168,16 +189,30 @@ export function payrollExplanationView(explanation: PayrollExplanation, now = ne
     salaryLines: explanation.salaryLines.map((line) => {
       const basis = line.rateBasis;
       const breakdown = line.breakdown;
+      const progressive = line.progressiveBasis;
       return {
         vehicle: line.vehicle || '—',
         operationsGroup: line.operationsGroup || '—',
         type: dailyTypeLabel(line.calculationType),
         trips: number(line.individualTrips),
-        rate: line.rate === null ? 'Theo từng ngày' : money(line.rate),
+        rate: progressive ? (progressive.averageRate === null ? 'Thiếu đơn giá' : `≈ ${number(progressive.averageRate)} đ/chuyến · bình quân`) : line.rate === null ? 'Theo từng ngày' : money(line.rate),
         salary: money(line.finalTripSalary),
         kpi: line.operationsKpiAdjustment ? `${number(line.operationsKpiAdjustment)} chuyến` : 'Không điều chỉnh',
         dailyStatus: dailyStatusLabel(line.dailyEvidenceStatus),
-        rateBasis: basis ? [
+        rateBasisHelp: progressive
+          ? `Áp dụng hai bậc ${dailyTypeLabel(progressive.mode)} cho tổng chuyến xe trong tháng. Ngưỡng còn lại = mốc gốc − giảm KPI − chuyến kế thừa (tối thiểu 0). Lương cá nhân = chuyến cá nhân × đơn giá bình quân chưa làm tròn, rồi làm tròn một lần đến đồng. Chi tiết ngày phân bổ theo cùng đơn giá bình quân; số tiền hiển thị từng ngày có thể chênh vài đồng khi cộng do làm tròn.`
+          : 'Số chuyến dùng chọn giá chỉ tính trong thời gian tài xế còn làm việc. Nếu nghỉ giữa tháng, chuyến sau ngày nghỉ không dùng để chọn bậc; sau đó hệ thống cộng điều chỉnh KPI.',
+        rateBasis: progressive ? [
+          { label: 'Cách tính', value: `Bình quân hai bậc · ${dailyTypeLabel(progressive.mode)}` },
+          { label: 'Tổng chuyến xe', value: number(progressive.vehicleTrips) },
+          { label: 'Mốc gốc', value: number(progressive.baseThreshold) },
+          { label: 'Giảm KPI', value: number(progressive.operationsKpiAdjustment) },
+          { label: 'Chuyến kế thừa', value: `${number(progressive.inheritedTrips)}${progressive.inheritanceGroup ? ` · ${progressive.inheritanceGroup} · trước ${dateLabel(progressive.transferDate)}` : ''}` },
+          { label: 'Ngưỡng còn lại', value: number(progressive.effectiveThreshold) },
+          { label: 'Chuyến xe bậc thấp', value: `${number(progressive.lowTrips)} × ${progressive.lowRate === null ? 'Thiếu đơn giá' : money(progressive.lowRate)}` },
+          { label: 'Chuyến xe bậc cao', value: `${number(progressive.highTrips)} × ${progressive.highRate === null ? 'Thiếu đơn giá' : money(progressive.highRate)}` },
+          { label: 'Lương cá nhân sau làm tròn', value: progressive.calculatedSalary === null ? 'Chưa đủ bằng chứng' : money(progressive.calculatedSalary) }
+        ] : basis ? [
           { label: 'Tổng chuyến xe', value: number(basis.vehicleTripsReported) },
           { label: 'Chuyến xe dùng chọn giá', value: number(basis.vehicleTripsAfterTerminationCutoff) },
           { label: 'Điều chỉnh KPI', value: number(basis.operationsKpiAdjustment) },
@@ -185,7 +220,7 @@ export function payrollExplanationView(explanation: PayrollExplanation, now = ne
           { label: 'Đơn giá 1 lái', value: basis.oneDriverRate === null ? 'Thiếu đơn giá' : money(basis.oneDriverRate) },
           { label: 'Đơn giá nhiều lái', value: basis.multiDriverRate === null ? 'Thiếu đơn giá' : money(basis.multiDriverRate) }
         ] : null,
-        breakdown: breakdown ? [
+        breakdown: !progressive && breakdown ? [
           { label: '1 lái', days: number(breakdown.oneDriver.days), trips: number(breakdown.oneDriver.trips), rate: breakdown.oneDriver.rate === null ? '—' : money(breakdown.oneDriver.rate), salary: money(breakdown.oneDriver.salary) },
           { label: 'Nhiều lái', days: number(breakdown.multiDriver.days), trips: number(breakdown.multiDriver.trips), rate: breakdown.multiDriver.rate === null ? '—' : money(breakdown.multiDriver.rate), salary: money(breakdown.multiDriver.salary) },
           { label: 'Tổng theo ngày', days: number(breakdown.oneDriver.days + breakdown.multiDriver.days), trips: number(breakdown.totalTrips), rate: '—', salary: money(breakdown.totalSalary), tone: 'total' }

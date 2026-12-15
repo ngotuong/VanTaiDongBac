@@ -280,6 +280,7 @@ Cột nghiệp vụ logic:
 
 Quy tắc:
 
+- Catalog options (candidate local, chưa deploy): ưu tiên danh sách validation đọc được trong tối đa 500 dòng đầu; nếu không có danh sách hợp lệ, đọc hết cột `Nguồn dầu`/`Nguồn chi` đến lastRow theo batch tối đa 1000 dòng, trim và loại trùng không phân biệt hoa thường. Không chỉ lấy giá trị của 500 giao dịch cũ, không gộp fallback vào validation có sẵn và không ghi/sửa validation của Sheet. Native table dropdown chưa xác minh qua Apps Script thật.
 - Tháng lấy từ Ngày;
 - Thành tiền và Công ty sở hữu là công thức, không cho sửa từ form/manage;
 - có cell số lít do người dùng nhập công thức cộng tay, ví dụ dạng `=120+340+160`;
@@ -501,7 +502,8 @@ Consumer tổng hợp ngày:
 - chi phí lương ngày gộp ba thành phần nhưng chỉ xuất một dòng trong thông báo: lương chuyến, lương cứng/khoán theo ngày và thưởng tuyển người có căn cứ ngày;
 - lương chuyến: dòng có đơn giá trực tiếp dùng `Số chuyến × Đơn giá`; dòng `HỖN_HỢP` phải tái sử dụng bằng chứng ngày có thẩm quyền của giải trình lương, ghép theo ngày–nhân sự–biển số–nhóm vận hành và đối chiếu lại số chuyến nguồn;
 - lương cứng/khoán theo ngày: chỉ lấy tài xế đang trong thời gian làm việc của tháng, dùng đúng `XL_LuongNhanSu.Lương cứng/ngày`; ngày có `NL_ChamCong.Tính lương cứng = Không` không phát sinh thành phần này, còn `Có` vẫn tính. Không tự chia `Lương cứng / khoán` tháng khi thiếu đơn giá ngày;
-- thưởng tuyển người: `DM_LichSuNhanSu` đợt ĐỦ, giao ngày vào/nghỉ và tính/dừng thưởng với tháng; dated `TUYEN_DU_2_LAI.Số tiền/xe / 2 / số ngày tháng`. Không lifetime cap 30 ngày; giữ raw accrual, đối chiếu SYS_AggThuongTuyen. Version triển khai theo context; chi tiết payroll contract;
+- thưởng tuyển người: `DM_LichSuNhanSu` đợt người được tuyển ĐỦ, giao ngày vào/nghỉ và tính/dừng thưởng với tháng; người tuyển nội bộ còn phải giao các đợt làm việc của chính người tuyển (ngày nghỉ bao gồm, không tính khoảng trống). Người tuyển ngoài giữ khoảng người được tuyển. Dated `TUYEN_DU_2_LAI.Số tiền/xe / 2 / số ngày tháng`. Không lifetime cap 30 ngày; giữ raw accrual, đối chiếu SYS_AggThuongTuyen; lịch sử chồng/không hợp lệ fail closed. Version triển khai theo context; chi tiết payroll contract mục 12;
+- chế độ khoán: candidate giải trình đọc `DM_CheDoLuong` theo kỳ, giữ riêng thưởng tính được và thực hưởng theo nhánh `SYS_LuongNhanSu!Z2`; Khoán + thưởng chỉ cộng thưởng tuyển, Lương khoán không cộng thưởng. Ngày/tên/chế độ đa nghĩa phải cảnh báo, không suy số 0 hoặc sửa tiền nguồn. Chi tiết payroll contract mục 13; trạng thái local/live theo context;
 - không phân bổ `Thưởng` khác, thưởng KPI quản lý, phạt, BHXH hoặc các khoản tháng khi chưa có căn cứ ngày;
 - nếu bằng chứng chuyến thiếu/đa nghĩa/lệch, chấm công mâu thuẫn hoặc tài xế có lương cứng/khoán nhưng thiếu `Lương cứng/ngày`, toàn bộ chỉ tiêu lương ngày phải đánh dấu `chưa có dữ liệu`, không trả tổng một phần;
 - tổng hợp ngày chỉ trình bày lợi nhuận gộp vận hành, không dùng để thay thế lợi nhuận thực tế hoặc kết quả kế toán theo tháng;

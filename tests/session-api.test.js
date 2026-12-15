@@ -115,3 +115,63 @@ test('GET session clears cookies only when both refresh and access authenticatio
     assert.equal(res.headers['Set-Cookie'].every((value) => /Max-Age=0/.test(value)), true);
   });
 });
+
+const logoutRequest = (cookie, origin='https://app.example') => ({
+  method:'DELETE', headers:{cookie,origin,host:'app.example','x-forwarded-proto':'https','x-vtdb-csrf':'session'}
+});
+
+test('logout revokes only the current Supabase session and clears both cookies', async () => {
+  const calls = [];
+  await withSessionEnvironment(async (url, init) => {
+    calls.push([url,init.method,init.headers.Authorization,init.headers.apikey]);
+    return response(true,204);
+  }, async () => {
+    const res = createResponse();
+    await handler(logoutRequest('vtdb_access_token=active; vtdb_refresh_token=refresh'),res);
+    assert.deepEqual(calls,[['https://auth.example/auth/v1/logout?scope=local','POST','Bearer active','anon']]);
+    assert.equal(res.statusCode,200);
+    assert.equal(res.headers['Set-Cookie'].filter(x=>x.includes('Max-Age=0')).length,2);
+  });
+});
+
+test('logout rejects foreign origins and handles empty cookies without network calls', async () => {
+  let count=0;
+  await withSessionEnvironment(async () => { count++; },async () => {
+    const bad=createResponse(),empty=createResponse();
+    await handler(logoutRequest('vtdb_access_token=active','https://other.example'),bad);
+    assert.equal(bad.statusCode,403);
+    assert.equal(bad.headers['Set-Cookie'],undefined);
+    await handler(logoutRequest(''),empty);
+    assert.equal(empty.statusCode,200);
+    assert.equal(count,0);
+  });
+});
+
+test('logout renews an expired session only to revoke it and never returns renewed credentials',async () => {
+  const calls=[];
+  await withSessionEnvironment(async (url,init)=>{
+    calls.push(url);
+    if(url.includes('/token?'))return response(true,200,{access_token:'new',refresh_token:'rotated'});
+    return init.headers.Authorization==='Bearer new'?response(true,204):response(false,401);
+  },async()=>{
+    for(const prefix of ['','vtdb_access_token=old; ']){
+      calls.length=0;
+      const res=createResponse();
+      await handler(logoutRequest(prefix+'vtdb_refresh_token=refresh'),res);
+      assert.equal(res.statusCode,200);
+      assert.equal(calls.length,prefix?3:2);
+      assert.equal(res.headers['Set-Cookie'].filter(x=>x.includes('Max-Age=0')).length,2);
+    }
+  });
+});
+
+test('logout clears local cookies and reports unconfirmed remote revocation',async()=>{
+  await withSessionEnvironment(async()=>response(false,503),async()=>{
+    const res=createResponse();
+    await handler(logoutRequest('vtdb_access_token=active'),res);
+    assert.equal(res.statusCode,503);
+    assert.equal(res.headers['Set-Cookie'].length,2);
+    assert.equal(res.body.ok,false);
+    assert.equal(res.body.cookiesCleared,true);
+  });
+});

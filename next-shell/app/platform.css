@@ -268,12 +268,33 @@ body.payroll-explanation-open { overflow: hidden; }
   --platform-border: #cbd5e1;
   --platform-primary: #0d9488;
   --platform-primary-strong: #062e2b;
+  /* One document layout for both staging and html2canvas's wider viewport.
+   * Interactive mobile rules above must not change the measured PNG height. */
+  display: block;
+  padding: 0;
+  border-width: 1px;
+  border-radius: 18px;
   max-height: none !important;
   color-scheme: light;
   color: var(--platform-text) !important;
   background: #ffffff !important;
 }
 
+.payroll-explanation-modal.is-exporting .payroll-explanation-swipe-handle { display: none; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-modal-head { min-height: 64px; padding: 9px 12px 9px 16px; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-section { padding: 12px 14px; }
+.payroll-explanation-modal.is-exporting :is(.payroll-explanation-summary, .payroll-explanation-components) { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-role-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.payroll-explanation-modal.is-exporting .payroll-explanation-line-head { gap: 8px; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-line-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.payroll-explanation-modal.is-exporting .payroll-explanation-line-summary > div { border-right: 1px solid var(--platform-border); border-bottom: 0; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-line-summary > div:last-child { border-right: 0; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-rate-basis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.payroll-explanation-modal.is-exporting .payroll-explanation-rate-basis > div { grid-template-columns: none; align-items: normal; border-right: 1px solid var(--platform-border); border-bottom: 1px solid var(--platform-border); }
+.payroll-explanation-modal.is-exporting .payroll-explanation-rate-basis > div:nth-child(3n) { border-right: 0; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-rate-basis > div:nth-last-child(-n+3) { border-bottom: 0; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-warnings { margin: 0 20px 18px; }
+.payroll-explanation-modal.is-exporting .payroll-explanation-source-note { padding: 9px 14px; }
 .payroll-explanation-modal.is-exporting .payroll-explanation-scroll { padding: 0 !important; }
 .payroll-explanation-modal.is-exporting .payroll-explanation-card { border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
 
@@ -6866,6 +6887,31 @@ html:root[data-theme="dark"] body :is(.modal-grid, .cashflow-c2, [data-business-
   background: #f8fafc !important;
 }
 
+/* Export clones retain the light document palette even under the dark root.
+ * The on-screen modal continues to follow the selected application theme. */
+html:root[data-theme="dark"] body .payroll-explanation-modal.is-exporting > .payroll-explanation-modal-head {
+  color: #ffffff !important;
+  background: linear-gradient(135deg, #0d9488, #062e2b) !important;
+}
+
+html:root[data-theme="dark"] body .payroll-explanation-modal.is-exporting .payroll-explanation-modal-head h2,
+html:root[data-theme="dark"] body .payroll-explanation-modal.is-exporting .payroll-explanation-modal-title > span {
+  color: #ffffff !important;
+}
+
+html:root[data-theme="dark"] body .payroll-explanation-modal.is-exporting .payroll-explanation-modal-head p {
+  color: #ccfbf1 !important;
+}
+
+html:root[data-theme="dark"] body .payroll-explanation-modal.is-exporting :is(.is-negative, .is-unmatched) {
+  color: #b91c1c !important;
+}
+
+html:root[data-theme="dark"] body .payroll-explanation-modal.is-exporting .payroll-explanation-table-wrap th {
+  color: #062e2b !important;
+  background: #f0fdfa !important;
+}
+
 /* R4 UI system hardening (2026-09-29).
  * This terminal layer owns live interactive surfaces that still inherit C2
  * light literals. Export surfaces keep the light document contract above. */
@@ -7414,36 +7460,161 @@ html body .cashflow-c2 .cashflow-mobile-page-status {
   }
 }
 
-/* Mobile period filter legibility lock (2026-11-28).
- * Keep complete dd/mm/yyyy values visible on narrow Fund screens and place the
- * quick-period control on its own row instead of squeezing both date controls.
- * This final cascade lock also keeps the Report quick-period select at the
- * iOS-safe 16px minimum without changing the approved 44px control height. */
+/* Quỹ shared-filter grid contract (2026-11-28).
+ * Controls are direct grid children: no display:contents bridge means Safari
+ * cannot leak desktop named areas into the mobile layout. */
+html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-grid {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) max-content !important;
+  grid-template-areas:
+    "dates quick"
+    "search action" !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: 100% !important;
+}
+
+html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-row-bottom {
+  grid-area: dates !important;
+}
+
+html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-quick-period-select.platform-content-select,
+html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-quick-period-select.platform-content-select[data-adaptive-filter='selected'] {
+  grid-area: quick !important;
+}
+
+html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-search-input {
+  grid-area: search !important;
+}
+
+html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-actions {
+  grid-area: action !important;
+}
+
 @media (max-width: 480px) {
-  html body .app main.main#platform-content .cashflow-c2 .cashflow-overview-filter-panel .cashflow-filter-stack {
-    grid-template-columns: minmax(0, 1fr) !important;
-    grid-template-areas: none !important;
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-grid {
+    --cashflow-mobile-separator-width: 11px;
+    grid-template-columns: minmax(0, 1fr) var(--cashflow-mobile-separator-width) minmax(0, 1fr) !important;
+    grid-template-areas:
+      "dates dates dates"
+      "quick spacer action"
+      "search search search" !important;
+    column-gap: 4px !important;
+    row-gap: 8px !important;
   }
 
-  html body .app main.main#platform-content .cashflow-c2 .cashflow-overview-filter-panel .cashflow-filter-row-top {
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-row-bottom {
     display: grid !important;
-    grid-template-columns: minmax(0, 1fr) !important;
-    grid-template-areas: none !important;
-    gap: 8px !important;
+    grid-template-columns: minmax(0, 1fr) var(--cashflow-mobile-separator-width) minmax(0, 1fr) !important;
+    align-items: center !important;
+    gap: 4px !important;
     width: 100% !important;
+    min-width: 0 !important;
   }
 
-  html body .app main.main#platform-content .cashflow-c2 .cashflow-overview-filter-panel .cashflow-filter-row-bottom {
-    grid-area: auto !important;
-    width: 100% !important;
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .date-range-separator {
+    width: var(--cashflow-mobile-separator-width) !important;
+    text-align: center !important;
   }
 
-  html body .app main.main#platform-content .cashflow-c2 .cashflow-overview-filter-panel .cashflow-quick-period-select.platform-content-select,
-  html body .app main.main#platform-content .cashflow-c2 .cashflow-overview-filter-panel .cashflow-quick-period-select.platform-content-select[data-adaptive-filter='selected'] {
-    grid-area: auto !important;
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-date-input {
     width: 100% !important;
     min-width: 0 !important;
     max-width: none !important;
+  }
+
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-search-input {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-actions {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-filter-actions .cashflow-filter-add {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-quick-period-select.platform-content-select,
+  html body .app main.main#platform-content .cashflow-c2 .cashflow-shared-filter .cashflow-quick-period-select.platform-content-select[data-adaptive-filter='selected'] {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+
+}
+
+/* Shared horizontal-navigation affordance: keep the selected tab whole and reveal overflow. */
+:is(.cashflow-scroll-tabs, .platform-scroll-tabs) {
+  scroll-padding-inline: 8px;
+  scroll-snap-type: inline proximity;
+}
+
+:is(.cashflow-scroll-tabs, .platform-scroll-tabs) > [role="tab"] {
+  scroll-snap-align: nearest;
+}
+
+:is(.cashflow-scroll-tabs, .platform-scroll-tabs)[data-scroll-right="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 30px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 30px), transparent 100%);
+}
+
+:is(.cashflow-scroll-tabs, .platform-scroll-tabs)[data-scroll-left="true"]:not([data-scroll-right="true"]) {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 30px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 30px, #000 100%);
+}
+
+:is(.cashflow-scroll-tabs, .platform-scroll-tabs)[data-scroll-left="true"][data-scroll-right="true"] {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 30px, #000 calc(100% - 30px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 30px, #000 calc(100% - 30px), transparent 100%);
+}
+
+.cashflow-horizontal-scroll {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cashflow-horizontal-scroll > .table-wrap {
+  max-width: 100%;
+}
+
+.cashflow-scroll-edge {
+  position: absolute;
+  z-index: 6;
+  top: 0;
+  bottom: 0;
+  width: 26px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.cashflow-scroll-edge-left {
+  left: 0;
+  background: linear-gradient(to right, color-mix(in srgb, var(--platform-text) 18%, transparent), transparent);
+}
+
+.cashflow-scroll-edge-right {
+  right: 0;
+  background: linear-gradient(to left, color-mix(in srgb, var(--platform-text) 18%, transparent), transparent);
+}
+
+.cashflow-horizontal-scroll[data-scroll-left="true"] > .cashflow-scroll-edge-left,
+.cashflow-horizontal-scroll[data-scroll-right="true"] > .cashflow-scroll-edge-right {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cashflow-scroll-edge {
+    transition: none;
   }
 }
 

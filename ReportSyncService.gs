@@ -51,12 +51,13 @@ var ReportSyncService = (function () {
     var dataVersion = String(syncOptions.dataVersion || (syncOptions.skipInvalidation === true
       ? context.getReportDataVersion() : context.beginReportRefreshBatch()));
     assertSourceVersion_(context, dataVersion);
+    var readToken = context.beginPublicationRead(dataVersion);
     var bundle = context.getReportBundle(targetMonth, true, {
       skipInvalidation: true,
       dataVersion: dataVersion,
       suppressSupabaseWrite: true
     });
-    return upsertPreparedReportBundle_(targetMonth, bundle, context, dataVersion);
+    return upsertPreparedReportBundle_(targetMonth, bundle, context, dataVersion, readToken);
   }
 
   function assertSourceVersion_(context, dataVersion) {
@@ -67,7 +68,7 @@ var ReportSyncService = (function () {
     }
   }
 
-  function upsertPreparedReportBundle_(targetMonth, bundle, context, dataVersion) {
+  function upsertPreparedReportBundle_(targetMonth, bundle, context, dataVersion, readToken) {
     assertSourceVersion_(context, dataVersion);
     var resolvedMonth = resolveBundleMonth(targetMonth, bundle, context.clean);
     var syncedAt = context.nowISOString();
@@ -86,6 +87,7 @@ var ReportSyncService = (function () {
       bundle: bundle,
       cacheVersion: context.getReportCacheVersion(),
       dataVersion: dataVersion,
+      readToken: readToken,
       syncedAt: syncedAt
     });
     return {
@@ -99,8 +101,10 @@ var ReportSyncService = (function () {
   }
 
   function syncDashboard(context) {
-    var dashboard = context.getDashboard('', true);
     var dataVersion = String(context.getReportDataVersion());
+    var readToken = context.beginPublicationRead(dataVersion);
+    var dashboard = context.getDashboard('', true, { skipInvalidation: true });
+    assertSourceVersion_(context, dataVersion);
     var syncedAt = context.nowISOString();
     context.upsertRows(TABLE_REPORT_BUNDLES, [context.buildReportBundleRow({
       spreadsheetId: context.spreadsheetId,
@@ -109,6 +113,7 @@ var ReportSyncService = (function () {
       bundle: dashboard,
       cacheVersion: context.getReportCacheVersion(),
       dataVersion: dataVersion,
+      readToken: readToken,
       syncedAt: syncedAt
     })], 'spreadsheet_id,report_month');
     context.writeSyncStatus('dashboard', 'transport', 'ok', 'Dashboard cache synced.', syncedAt);
@@ -121,8 +126,9 @@ var ReportSyncService = (function () {
   // source_data_version and the UI queues the dedicated refresh on demand.
   function syncReportDashboardPair(month, context) {
     var targetMonth = context.clean(month) || 'latest';
-    var dashboard = context.getDashboard('', true);
     var dataVersion = String(context.getReportDataVersion());
+    var readToken = context.beginPublicationRead(dataVersion);
+    var dashboard = context.getDashboard('', true, { skipInvalidation: true });
     if (targetMonth === 'latest') {
       var recentMonths = getRecentReportMonths(1, context);
       if (recentMonths.length) targetMonth = recentMonths[0];
@@ -148,6 +154,7 @@ var ReportSyncService = (function () {
         bundle: bundle,
         cacheVersion: cacheVersion,
         dataVersion: dataVersion,
+        readToken: readToken,
         syncedAt: syncedAt
       }),
       context.buildReportBundleRow({
@@ -157,6 +164,7 @@ var ReportSyncService = (function () {
         bundle: dashboard,
         cacheVersion: cacheVersion,
         dataVersion: dataVersion,
+        readToken: readToken,
         syncedAt: syncedAt
       })
     ];
@@ -193,8 +201,9 @@ var ReportSyncService = (function () {
     };
     var allResult = null;
     try {
+      var allReadToken = context.beginPublicationRead(dataVersion);
       var allBundle = context.getReportBundle('Tất cả', true, batchOptions);
-      allResult = upsertPreparedReportBundle_('Tất cả', allBundle, context, dataVersion);
+      allResult = upsertPreparedReportBundle_('Tất cả', allBundle, context, dataVersion, allReadToken);
     } catch (err) {
       errors.push({ reportMonth: 'Tất cả', error: err && err.message ? err.message : String(err) });
     }

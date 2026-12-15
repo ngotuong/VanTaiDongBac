@@ -1,5 +1,7 @@
+const { createFundBalanceRepository } = require('./fund-balance-repository');
 const { withDeadline } = require('../services/request-deadline');
 function createNotificationBundleRepository({ fetchImpl = fetch, httpError }) {
+  const balances = createFundBalanceRepository({ fetchImpl, httpError });
   fetchImpl = withDeadline(fetchImpl);
   function headers(config) {
     return { apikey: config.serviceRoleKey, Authorization: `Bearer ${config.serviceRoleKey}`, Accept: 'application/json' };
@@ -23,20 +25,18 @@ function createNotificationBundleRepository({ fetchImpl = fetch, httpError }) {
     return rows[0] || null;
   }
 
-  async function findFund(config, workbookYear) {
-    const now = new Date();
-    const local = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Ho_Chi_Minh' }));
-    const year = String(workbookYear || '');
-    const monthKey = `${year}-${String(local.getMonth() + 1).padStart(2, '0')}`;
+  async function findFund(config, workbookYear, now) {
+    const monthKey = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).format(now).slice(0, 7);
     const ruleQuery = new URLSearchParams({ select: 'enabled,threshold_value,notification_body,updated_at', rule_key: 'eq.fund-current-balance-below-10m', limit: '1' });
-    const monthQuery = new URLSearchParams({ select: 'payload,synced_at,month_key', year: `eq.${year}`, month_key: `eq.${monthKey}`, limit: '1' });
-    const fallbackQuery = new URLSearchParams({ select: 'payload,synced_at,month_key', year: `eq.${year}`, month_key: 'eq.', limit: '1' });
-    const [rules, monthRows, fallbackRows] = await Promise.all([
+    const [rules, bundle] = await Promise.all([
       read(config, 'notification_rule_configs', ruleQuery, 'Không đọc được quy tắc cảnh báo Quỹ.'),
-      read(config, 'fund_overview_bundles', monthQuery, 'Không đọc được số dư Quỹ.'),
-      read(config, 'fund_overview_bundles', fallbackQuery, 'Không đọc được số dư Quỹ.')
+      balances.findVerified(config, workbookYear, monthKey, now).catch(() => {
+        // Keep other categories available. The independent push job still reports read failures.
+        console.warn('notification_center_fund_balance_unavailable');
+        return null;
+      })
     ]);
-    return { rule: rules[0] || null, bundle: monthRows[0] || fallbackRows[0] || null };
+    return { rule: rules[0] || null, bundle };
   }
 
   async function findDailySummary(config, year) {
@@ -56,14 +56,14 @@ function createNotificationBundleRepository({ fetchImpl = fetch, httpError }) {
     return rows[0] || null;
   }
 
-  async function find(config, summaryDateKey, workbookYear) {
+  async function find(config, summaryDateKey, workbookYear, now = new Date()) {
     const summaryYear = String(summaryDateKey || '').slice(0, 4);
     const syncQuery = new URLSearchParams({ select: 'sync_key,module,status,message,synced_at,updated_at', order: 'updated_at.desc', limit: '200' });
     const jobsQuery = new URLSearchParams({ select: 'id,module,action,status,payload,attempts,max_attempts,last_error,next_run_at,locked_at,claimed_at,created_at,updated_at', status: 'in.(pending,processing,failed)', 'payload->>year': `eq.${workbookYear}`, order: 'updated_at.desc', limit: '100' });
     const [trip, operations, fund, dailySummary, dailyFundSummary, syncStatuses, writeJobs] = await Promise.all([
       findBundle(config, `${workbookYear}:XL_DoiSoatChuyen`, 'notifications:active'),
       findBundle(config, `${workbookYear}:SYSTEM_NOTIFICATIONS`, 'operations:active'),
-      findFund(config, workbookYear),
+      findFund(config, workbookYear, now),
       findDailySummary(config, /^20\d{2}$/.test(summaryYear) ? summaryYear : workbookYear),
       findFundDailySummary(config, summaryDateKey),
       read(config, 'sync_status', syncQuery, 'Không đọc được trạng thái đồng bộ.'),

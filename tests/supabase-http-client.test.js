@@ -7,6 +7,16 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..');
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 
+for (const reason of ['PAUSED','EPOCH_CHANGED']) {
+  test(`publication ${reason} defers refresh without HTTP replay or transport cooldown`, () => {
+    const {client,requests,sleeps}=loadClient({responses:[{code:423,body:JSON.stringify({code:'PT423',message:'REPORT_PUBLICATION_'+reason})}]});
+    assert.throws(()=>client.callRpc('begin_report_publication',{}),error=>error.publicationDeferred===true&&error.refreshDeferred===true);
+    assert.equal(requests.length,1);
+    assert.equal(sleeps.length,0);
+    assert.equal(client.getCooldown().active,false);
+  });
+}
+
 function loadClient(options = {}) {
   const requests = [];
   const sleeps = [];

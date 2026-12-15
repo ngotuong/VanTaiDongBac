@@ -121,6 +121,8 @@ Foreground handler chỉ được phép:
 
 Handler không chạy catalog, manage history, notification, audit, payroll backfill hoặc full refresh. Nó phải trả kết quả phân loại `published`, `not_ready`, `retryable`, `terminal` để dispatcher/reconciler quyết định retry; response transport mơ hồ không được coi là chưa publish nếu ACK đã tồn tại.
 
+Ordering giữa các generation phải được enforce ở DB, gồm cả writer legacy. Candidate migration028 dùng read reservation cấp trước payload read, gắn workbook/version và sequence DB. Pair cũ bị thay thế kết thúc `superseded`, không ACK đã publish. Guard không chỉ dựa vào version check Apps Script trước network RPC; timestamp hoàn tất muộn hơn không chứng minh snapshot mới hơn. Chi tiết và compatibility boundary thuộc [cache contract](../contracts/CACHE_AND_QUEUE_CONTRACTS.md); trạng thái rollout thuộc context.
+
 ### 3.5. Background lane
 
 `syncRealtimeCache()` và các trigger nền tiếp tục tồn tại trong giai đoạn chuyển đổi để:

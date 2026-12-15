@@ -1,3 +1,5 @@
+const { assertFundSourceCoherence } = require('./fund-source-coherence.js');
+
 function createFundTransactionPageService() {
   const text = (value) => String(value == null ? '' : value).trim();
   const number = (value) => {
@@ -21,6 +23,7 @@ function createFundTransactionPageService() {
   function build(input = {}) {
     const manifests = Array.isArray(input.manifests) ? input.manifests : [];
     const pageBundles = Array.isArray(input.pageBundles) ? input.pageBundles : [];
+    const source = assertFundSourceCoherence([...manifests, ...pageBundles]);
     const page = Math.max(1, Math.floor(number(input.page) || 1));
     const pageSize = Math.max(1, Math.min(100, Math.floor(number(input.pageSize) || 20)));
     const startDate = text(input.startDate);
@@ -59,6 +62,7 @@ function createFundTransactionPageService() {
     const cacheVersion = manifests.map((item) => text(item?.pagination?.version)).filter(Boolean).sort().join(':');
     return {
       ok: true,
+      ...source,
       months,
       transactions,
       totalRows,
@@ -78,6 +82,7 @@ function createFundTransactionPageService() {
   }
 
   function buildDirectPage(manifest, pageBundles, requestedPage, requestedPageSize) {
+    const source = assertFundSourceCoherence([manifest, ...(pageBundles || [])]);
     const page = Math.max(1, Math.floor(number(requestedPage) || 1));
     const pageSize = Math.max(1, Math.min(100, Math.floor(number(requestedPageSize) || 20)));
     const totalRows = number(manifest?.pagination?.totalRows ?? manifest?.totalRows);
@@ -93,6 +98,7 @@ function createFundTransactionPageService() {
     const transactions = rows.slice(localOffset, localOffset + pageSize);
     return {
       ...manifest,
+      ...source,
       transactions,
       totalRows,
       displayedRows: transactions.length,

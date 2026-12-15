@@ -26,6 +26,7 @@ function loadService(overrides = {}) {
     },
     beginReportRefreshBatch() { calls.batchStarts += 1; return dataVersion; },
     getReportDataVersion() { return dataVersion; },
+    beginPublicationRead() { return 'synthetic-read-token'; },
     getReportCacheVersion() { return 'v13'; },
     buildReportBundleRow(options) {
       return {
@@ -96,7 +97,7 @@ test('report bundle and dashboard sync preserve rows, conflict key, status, and 
         spreadsheetId: 'synthetic-transport-sheet', reportMonth: '07/2026',
         sourceSheetNames: ['BC_TongQuan', 'BC_BangLuong', 'BC_TongHopXe', 'BC_TongHopDuAn'],
         bundle: { overview: { months: [['Tháng'], ['05/2026'], ['06/2026'], ['07/2026']] }, selected: '07/2026' },
-        cacheVersion: 'v13', dataVersion, syncedAt: syncTime
+        cacheVersion: 'v13', dataVersion, readToken: 'synthetic-read-token', syncedAt: syncTime
       }
     },
     {

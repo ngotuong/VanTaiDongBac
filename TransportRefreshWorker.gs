@@ -19,18 +19,47 @@ var TransportRefreshWorker = (function () {
     // A catalog edit must reach its read model before unrelated historical work.
     var tasks = unique_(item.catalogs).map(function (sheet) { return ['catalog', sheet]; });
     var sheets = unique_(item.sheets);
+    // Fuel options derive from transaction columns, not a DM_* catalog table.
+    // Keep this dependency for direct edits and probe-managed fast publication.
+    var fuelOptions = !(item.catalogs || []).length && sheets.indexOf('NL_Dau') >= 0
+      ? [['catalogOptions', ''], ['catalogOptions', 'dau']] : [];
     var pairMonth = unique_(item.priorityMonths).filter(function (month) {
       return (item.months || []).indexOf(month) >= 0;
     }).sort().reverse()[0] || unique_(item.months).sort().reverse()[0] || context.currentMonth || '';
     var fastLane = item.priority === true && item.full !== true && item.refreshDashboard === true && !!pairMonth;
     // A scoped human-edit burst has already observed the 15-second quiet
     // window. Publish Dashboard + Report atomically before manage caches.
-    if (fastLane) tasks.push(['publishGeneration', pairMonth], ['background']);
+    var monthFirst = context.monthFirst === true && fastLane && sheets.length === 1 &&
+      /^NL_(VanChuyen|Dau|TaiXe)$/.test(sheets[0]) && !(item.catalogs || []).length &&
+      (item.sources || []).length === 1 && item.sources[0] === 'sheet:' + sheets[0] + ':EDIT' &&
+      (item.months || []).length === 1 && (item.fastManagedSheets || []).indexOf(sheets[0]) < 0;
+    var turn = context.publishedTurn;
+    // A receipt lives only for this tick. Never carry it across a retry, a
+    // different sheet/month or a merged/replaced generation.
+    var reuse = monthFirst && !item.attempts && turn && turn.confirmed &&
+      turn.input.generationId === item.generationId && turn.input.sheet === sheets[0] &&
+      turn.input.month === pairMonth && turn.confirmed();
+    if (reuse) {
+      var ack = turn.input.publication;
+      item.reportDataVersion = String(ack.source_data_version);
+      item.priorityReport = pairMonth;
+      item.priorityReports = unique_((item.priorityReports || []).concat([pairMonth]));
+      item.publicationAcks = uniquePublicationAcks_((item.publicationAcks || []).concat(
+        [ack.report_month, '__dashboard_latest__'].map(function (key) {
+          return { cacheKey: key, generationAt: item.generationAt, generationId: item.generationId, publishedAt: ack.published_at };
+        })));
+    } else if (fastLane) {
+      tasks.push(['publishGeneration', pairMonth]);
+      if (monthFirst) tasks.push(['manageMonth', sheets[0], pairMonth]);
+    }
+    if (fastLane) tasks = tasks.concat([['background']], fuelOptions);
     sheets.forEach(function (sheet) {
       if ((item.fastManagedSheets || []).indexOf(sheet) >= 0) return;
       tasks.push(['manage', sheet]);
       unique_((item.priorityMonths || []).concat(context.currentMonth ? [context.currentMonth] : []))
-        .sort().reverse().forEach(function (month) { tasks.push(['manageMonth', sheet, month]); });
+        .sort().reverse().forEach(function (month) {
+          if (!monthFirst || month !== pairMonth) tasks.push(['manageMonth', sheet, month]);
+        });
     });
     if (!fastLane && !item.fastDashboard && (item.refreshDashboard || item.full || (item.sheets || []).length)) tasks.push(['dashboard']);
     if (item.full) tasks.push(['discoverReports']);
@@ -41,7 +70,7 @@ var TransportRefreshWorker = (function () {
         return reports.length > 1 ? [reports[0], ['background']].concat(reports.slice(1)) : reports;
       }
     }
-    if (!fastLane) tasks.push(['background']);
+    if (!fastLane) tasks = tasks.concat(fuelOptions, [['background']]);
     if (item.full) sheets.forEach(function (sheet) { tasks.push(['discoverManage', sheet]); });
     tasks.push(['prepareReports']);
     if ((item.catalogs || []).length) {
@@ -53,7 +82,8 @@ var TransportRefreshWorker = (function () {
 
   function runStage_(item, context) {
     // Upgrade an interrupted older plan without discarding its business scope.
-    if (context.planVersion && item.planVersion !== context.planVersion) {
+    if ((context.planVersion && item.planVersion !== context.planVersion) ||
+        (context.restartForeground && context.restartForeground(item))) {
       delete item.tasks;
       delete item.inputHashes;
       delete item.fastManagedSheets;
@@ -62,6 +92,11 @@ var TransportRefreshWorker = (function () {
       delete item.priorityReports;
       delete item.reportDataVersion;
       delete item.fundTransactionsCapture;
+      delete item.fundCapture;
+      delete item.fundPlanSource;
+      delete item.earlyLoans;
+      delete item.advanceHistoryMonth;
+      delete item.advancedHistoryVersion;
       item.background = false;
       item.planVersion = context.planVersion;
     }
@@ -130,6 +165,14 @@ var TransportRefreshWorker = (function () {
       }
       if (!result || result.ok === false) throw new Error(JSON.stringify(result || 'Refresh returned no result.'));
       if (item.background && task && /^(manageMonth|report|fundOverview|fundTransactionsPublish|fundLoans|fundCatalog|catalog)$/.test(task[0])) item.priorityRestarts = 0;
+      // A lost snapshot can replace a publish stage with recapture. Only
+      // acknowledge actual foreground writes, after the repository returned.
+      if (context.step === 'fundPending' && context.recordTimeline && !item.background &&
+          task && /^(fundTransactionsPublish|fundOverview|fundLoans)$/.test(task[0]) &&
+          result.ok === true && !result.alreadyPublished && !added.length) {
+        try { context.recordTimeline('published', item, { stage: stage, cacheKey: result.filterKey || task[1] || 'year' }, new Date(context.nowMillis()).toISOString()); }
+        catch (fundTimelineError) { context.log('refresh_timeline_failed:fund_published'); }
+      }
       // Record publication only after syncReport succeeds, never while planning.
       if (task && task[0] === 'report') item.priorityReports = unique_((item.priorityReports || []).concat([task[1]]));
       if (task && task[0] === 'publishGeneration') {
@@ -185,6 +228,7 @@ var TransportRefreshWorker = (function () {
         months: (item.months || []).slice(), full: item.full === true,
         remainingStages: item.tasks.length, elapsedMs: elapsedMs, acknowledgement: acknowledgement };
     } catch (err) {
+      if (err && err.fundPaymentPending) throw err;
       if (err && (err.refreshDeferred || err.transportDeferred)) {
         context.log('refresh_stage_deferred:' + stage);
         return { ok: false, deferred: true, mode: 'tick', step: context.step || 'transportReportsPending', stage: stage,
@@ -234,10 +278,26 @@ var TransportRefreshWorker = (function () {
           acknowledgement: { acknowledged: false, continuing: true } };
         break;
       }
-      result = runStage_(item, context);
+      try {
+        result = runStage_(item, context);
+      } catch (error) {
+        if (!error || !error.fundPaymentPending || context.step !== 'fundPending') throw error;
+        // A payment may start during planning or any capture guard. Never
+        // checkpoint an empty plan as complete or hold the full crash lease.
+        delete item.tasks;
+        delete item.fundCapture;
+        delete item.fundTransactionsCapture;
+        context.saveProgress(item, 3000);
+        context.log('fund_payment_waiting_for_verification');
+        result = { ok: false, deferred: true, mode: 'tick', step: context.step,
+          stage: 'fundPaymentPending', retryAtMillis: context.nowMillis() + 3000,
+          acknowledgement: { acknowledged: false, continuing: true } };
+      }
       stages.push(result.stage);
+      var nextIsMonth = context.monthFirst && item.tasks && item.tasks[0] && item.tasks[0][0] === 'manageMonth';
       if (!result.ok || result.acknowledgement.acknowledged ||
-          result.stage.indexOf('report:') === 0 || result.stage.indexOf('publishGeneration:') === 0 ||
+          result.stage.indexOf('report:') === 0 || (result.stage.indexOf('publishGeneration:') === 0 && !nextIsMonth) ||
+          (context.monthFirst && result.stage.indexOf('manageMonth:') === 0 && !item.background) ||
           (context.shouldYieldAfterStage && context.shouldYieldAfterStage(result, item)) ||
           context.nowMillis() >= deadline ||
           !context.claimNext || index + 1 >= maxStages) break;

@@ -61,6 +61,7 @@ Khai báo `background-color` không xóa `background-image`. Khi chuyển một 
 - Form ngắn ưu tiên hai cột khi đủ rộng; trường nội dung dài chiếm toàn hàng.
 - Nhãn ngày tùy biến và input date native không được cùng hiển thị; native input chỉ sở hữu tương tác và accessible name.
 - Empty/loading/error không được dùng spacing của hàng dữ liệu thường.
+- Quỹ chỉ hiển thị số tiền, tổng nợ, footer và phân trang sau khi truy vấn đúng năm/kỳ/search/đối tác/trang đã đọc thành công. Chưa tải hoặc đọc lỗi không được hiển thị tổng `0` hay “không có giao dịch/công nợ” như một kết quả hợp lệ. Giữ bộ lọc và nút thử lại khi lỗi; lỗi từ SSR phải giữ nguồn gốc theo từng surface. Làm mới cùng truy vấn được giữ dữ liệu hợp lệ trước đó; phản hồi cũ không được xác nhận truy vấn mới. Khoảng ngày thiếu/ngoài năm có thông báo chọn ngày, không spinner vô hạn. Trạng thái rỗng và số 0 hợp lệ vẫn hiển thị sau lần đọc thành công.
 
 ## 5. Dark Mode và accessibility
 

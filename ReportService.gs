@@ -23,6 +23,8 @@ var ReportService = (function () {
     return SheetService.getReportDataVersion();
   }
 
+  function markReportSourceChanged() { return SheetService.markReportSourceChanged(); }
+
   function getReportCacheVersion() {
     return SheetService.getReportCacheVersion();
   }
@@ -34,6 +36,7 @@ var ReportService = (function () {
     getReportBundle: getReportBundle,
     beginReportRefreshBatch: beginReportRefreshBatch,
     getReportDataVersion: getReportDataVersion,
+    markReportSourceChanged: markReportSourceChanged,
     getReportCacheVersion: getReportCacheVersion
   };
 })();

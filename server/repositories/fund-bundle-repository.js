@@ -41,6 +41,23 @@ function createFundBundleRepository({ fetchImpl = fetch, httpError }) {
     if (!response.ok || !Array.isArray(rows)) throw httpError(502, 'Không đọc được trang cache Thu chi từ Supabase.');
     return rows;
   }
-  return { find, findPages, upsert };
+  async function findVersions(config, table, year, keys, includeSource = false) {
+    const key = table === 'fund_transaction_bundles' ? 'filter_key' : 'month_key';
+    const query = new URLSearchParams({
+      select: key + ',updated_at,synced_at' + (includeSource ? ',source_version:payload->>fundSourceVersion' : ''), year: 'eq.' + year,
+      [key]: keys.length === 1 ? 'eq.' + keys[0] : 'in.(' + keys.map(value => '"' + value + '"').join(',') + ')',
+      order: key + '.asc', limit: String(keys.length)
+    });
+    const response = await fetchImpl(config.supabaseUrl + '/rest/v1/' + table + '?' + query, {
+      headers: { apikey: config.serviceRoleKey, Authorization: 'Bearer ' + config.serviceRoleKey },
+      cache: 'no-store', signal: AbortSignal.timeout(2000)
+    });
+    const rows = response.ok && await response.json().catch(() => null);
+    if (!Array.isArray(rows) || rows.some(row => !keys.includes(row?.[key]) || !row.updated_at || !row.synced_at)) {
+      throw httpError(502, 'Không đọc được phiên bản Quỹ.');
+    }
+    return rows.map(row => [row[key], row.updated_at, row.synced_at, ...(includeSource ? [String(row.source_version || '')] : [])]);
+  }
+  return { find, findPages, findVersions, upsert };
 }
 module.exports = { createFundBundleRepository };

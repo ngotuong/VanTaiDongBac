@@ -35,6 +35,8 @@ var SyncGenerationForegroundWorker = (function () {
 
     var reportMonth = toDisplayMonth_(source.monthKey);
     var versionBefore = String(ctx.getReportDataVersion() || '');
+    var publishEnabled = typeof ctx.isPublishEnabled === 'function' && ctx.isPublishEnabled(workbook.spreadsheetId);
+    var readToken = publishEnabled ? ctx.beginPublicationRead(workbook.spreadsheetId, versionBefore) : null;
     var freshOptions = {
       skipInvalidation: true,
       suppressRuntimeCacheWrite: true,
@@ -60,8 +62,11 @@ var SyncGenerationForegroundWorker = (function () {
     if (String(ctx.getReportDataVersion() || '') !== versionAfterRead) {
       return retryWithMetadata_('source_version_changed', 30, source, reportMonth, versionAfterRead);
     }
+    if (publishEnabled && !ctx.isPublishEnabled(workbook.spreadsheetId)) {
+      return retryWithMetadata_('publication_disabled', 30, source, reportMonth, versionAfterRead);
+    }
 
-    if (typeof ctx.isPublishEnabled === 'function' && ctx.isPublishEnabled(workbook.spreadsheetId)) {
+    if (publishEnabled) {
       var audience = typeof ctx.getPublicationAudience === 'function'
         ? String(ctx.getPublicationAudience() || '').trim().toLowerCase() : 'preview';
       if (['preview', 'production'].indexOf(audience) === -1) {
@@ -100,6 +105,7 @@ var SyncGenerationForegroundWorker = (function () {
         spreadsheetId: workbook.spreadsheetId,
         reportMonth: reportMonth,
         generationId: String(row.generation_id || ''),
+        readToken: readToken,
         sourceDataVersion: versionAfterRead,
         cacheVersion: cacheVersion,
         publishedAt: publishedAt,
@@ -108,6 +114,12 @@ var SyncGenerationForegroundWorker = (function () {
         audience: audience,
         semanticBuildStamp: String(row.semantic_build_stamp || ctx.buildStamp || 'unversioned')
       });
+      if (publication && publication.status === 'superseded') {
+        return { action: 'superseded', publication: publication };
+      }
+      if (!publication || publication.status !== 'published') {
+        throw new Error('Publication RPC did not return a durable terminal outcome.');
+      }
       return {
         action: 'published',
         publication: publication,
@@ -365,6 +377,9 @@ var SyncGenerationForegroundWorker = (function () {
       },
       buildReportBundleRow: function (options) {
         return SupabaseReportCacheRepository.buildBundleRow(options);
+      },
+      beginPublicationRead: function (spreadsheetId, dataVersion) {
+        return SupabaseReportCacheRepository.beginRead(spreadsheetId, dataVersion);
       },
       publishPair: function (input) { return SupabaseSyncGenerationRepository.publishPair(input); },
       buildStamp: String(typeof RUNTIME_BUILD_STAMP !== 'undefined' ? RUNTIME_BUILD_STAMP : 'unversioned-local'),

@@ -42,6 +42,9 @@ var SyncGenerationShadowService = (function () {
     var numRows = positiveInteger_(options.numRows);
     if (!startRow || !numRows) { startRow = null; numRows = null; }
 
+    var dispatchEnabled = options.requestDispatch === true && queueName === 'signal' && moduleName === 'transport' &&
+      sourceType.indexOf('sheet-trigger:') === 0 && typeof ctx.isDispatchEnabled === 'function' && ctx.isDispatchEnabled();
+    var sourceDataVersion = dispatchEnabled ? ctx.markSourceChanged() : options.sourceDataVersion;
     var admission = admit_({
       module: moduleName,
       sourceType: sourceType,
@@ -89,12 +92,19 @@ var SyncGenerationShadowService = (function () {
       source_committed_at: options.sourceCommittedAt ? normalizeDate_(options.sourceCommittedAt, signalAt) : signalAt,
       last_signal_at: signalAt,
       not_before: notBefore,
-      source_data_version: clean_(options.sourceDataVersion).slice(0, 180),
+      source_data_version: clean_(sourceDataVersion).slice(0, 180),
       legacy_queue_generation_id: clean_(options.legacyQueueGenerationId || generationId).slice(0, 180),
       semantic_build_stamp: clean_(options.semanticBuildStamp || 'unversioned-local').slice(0, 120) || 'unversioned-local'
     };
-    ctx.repository.enqueue(row);
-    return { ok: true, enabled: true, recorded: true, eventKey: row.event_key, row: row };
+    var requestDispatch = dispatchEnabled && sourceType === 'sheet-trigger:EDIT';
+    var persisted = requestDispatch ? ctx.repository.enqueueForDispatch(row) : ctx.repository.enqueue(row);
+    if (requestDispatch && (!persisted || persisted.event_key !== row.event_key ||
+        (persisted.dispatch_requested !== true && ['published', 'failed', 'shadowed', 'superseded', 'quarantined'].indexOf(persisted.status) === -1))) {
+      throw new Error('Producer dispatch intent was not durably accepted.');
+    }
+    return { ok: true, enabled: true, recorded: true, eventKey: row.event_key, row: row,
+      dispatchRequested: requestDispatch && persisted.dispatch_requested === true,
+      dispatchStatus: requestDispatch ? persisted.status : '' };
   }
 
   function admit_(input) {
@@ -136,6 +146,13 @@ var SyncGenerationShadowService = (function () {
         return ['1', 'true', 'yes', 'on'].indexOf(String(value || '').trim().toLowerCase()) !== -1;
       },
       repository: SupabaseSyncGenerationRepository,
+      markSourceChanged: function () { return ReportService.markReportSourceChanged(); },
+      isDispatchEnabled: function () {
+        var props = PropertiesService.getScriptProperties();
+        return ['SYNC_FOREGROUND_SHADOW_ENABLED', 'SYNC_FOREGROUND_PUBLISH_ENABLED'].some(function (key) {
+          return ['1', 'true', 'yes', 'on'].indexOf(String(props.getProperty(key) || '').trim().toLowerCase()) !== -1;
+        });
+      },
       nowISOString: function () { return new Date().toISOString(); },
       sha256: sha256Hex_
     };

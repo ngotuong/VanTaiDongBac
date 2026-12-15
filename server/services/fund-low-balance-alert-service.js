@@ -35,7 +35,8 @@ function createFundLowBalanceAlertService({ balanceRepository, ruleRepository, r
         : workbookContextService.resolve({ module: 'cashflow' });
       year = context.year;
     }
-    const balance = await balanceRepository.currentBalance(config, year, clock.monthKey);
+    const balance = await balanceRepository.currentBalance(config, year, clock.monthKey, currentTime);
+    if (!balance) return { ruleKey: RULE_KEY, ruleEnabled: Boolean(rule.enabled), skipped: 'fund_cache_pending', wouldSend: false, evaluatedAt: currentTime.toISOString() };
     const state = await ruleRepository.find(config, RULE_KEY);
     const roleSet = new Set(rule.recipient_roles || []);
     const eligibleUsers = (await appUserRepository.list(config)).filter((user) => user.active && roleSet.has(user.role));
@@ -82,6 +83,7 @@ function createFundLowBalanceAlertService({ balanceRepository, ruleRepository, r
     const rule = await loadRule(config);
     if (!rule.enabled) return { dryRun: false, ruleKey: RULE_KEY, ruleEnabled: false, sent: 0, failed: 0, skipped: 'rule_disabled' };
     const inspection = await inspect(config, rule);
+    if (inspection.skipped) return publicResult(inspection, { dryRun: false, sent: 0, failed: 0 });
     if (!inspection.underThreshold) { await saveState(config, inspection, { lastResult: 'recovered_or_safe' }); return publicResult(inspection, { dryRun: false, sent: 0, failed: 0, skipped: 'balance_not_below_threshold' }); }
     if (!inspection.subscriptions.length) { await saveState(config, inspection, { lastResult: 'no_subscriptions' }); return publicResult(inspection, { dryRun: false, sent: 0, failed: 0, skipped: 'no_subscriptions' }); }
     webPush.setVapidDetails(config.vapidSubject, config.vapidPublicKey, config.vapidPrivateKey);

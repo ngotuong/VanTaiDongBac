@@ -241,6 +241,20 @@
           ""
         ]
       ]
+    },
+    "DM_CheDoLuong": {
+      "headerRow": 1,
+      "headers": [
+        "Nhân sự",
+        "Chế độ lương",
+        "Mức khoán",
+        "Hiệu lực từ",
+        "Hiệu lực đến",
+        "Dự án",
+        "Trạng thái",
+        "Ghi chú"
+      ],
+      "rows": []
     }
   }
 }

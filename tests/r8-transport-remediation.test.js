@@ -34,8 +34,8 @@ function sheetHarness(volume = '') {
   const sandbox = vm.createContext({
     APP_CONFIG: { spreadsheetId: 'isolated', year: '2026', sheets: { vanChuyen: { name: 'NL_VanChuyen', headerRow: 2 } } },
     SpreadsheetApp: { openById: (id) => { assert.equal(id, 'isolated'); return { getSheetByName: () => sheet }; } },
-    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-    PropertiesService: { getScriptProperties: () => ({ setProperty() {} }) }
+    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }), getUserLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: () => null, setProperty() {} }) }
   });
   for (const file of ['NormalizationUtils.gs', 'ValidationService.gs', 'SheetWritePreserver.gs', 'SheetService.gs']) vm.runInContext(read(file), sandbox);
   return { service: sandbox.SheetService, validation: sandbox.ValidationService, values, headers, writes: () => writes };

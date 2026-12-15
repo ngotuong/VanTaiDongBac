@@ -138,8 +138,66 @@ test('sheet event storage outage is deferred without a trigger failure email', (
 test('a successful worker refresh retains a failed housekeeping result in the combined tick', () => {
   const h = harness({ sourceCost: 1000, failSource: 'poll:fuel' });
   const q = h.s.ManualReportRefreshQueueService;
-  q.claimNextDue = () => ({ due: true, key: 'transport', nextPreferredKey: 'fund', claims: {}, item: { full: false, months: ['2026-10'], tasks: [['manage', 'NL_Dau']], planVersion: 4, skipVerification: true } });
+  q.claimNextDue = () => ({ due: true, key: 'transport', nextPreferredKey: 'fund', claims: {}, item: { full: false, months: ['2026-10'], tasks: [['manage', 'NL_Dau']], planVersion: 5, skipVerification: true } });
   q.saveProgress = () => ({}); q.acknowledge = () => ({ acknowledged: true }); q.claimDue = () => ({ due: false });
   const r = h.tick(); assert.equal(r.stage, 'manage:NL_Dau'); assert.equal(r.acknowledgement.acknowledged, true);
   assert.equal(r.ok, false); assert.equal(r.housekeeping.result.source, 'fuel');
+});
+
+function publishedEdit({ versionRace, failedWrite, disabled, replaced, limited, badAck, sourceCost = 500 } = {}) {
+  const h = harness({ sourceCost }), {s,p} = h;
+  const key = 'SUPABASE_SHEET_SIGNAL_TRANSPORT_2026';
+  const signal = { token: 'edit-16', at: 900000, eventType: 'EDIT', scopes: [{gridId:731,startRow:3,numRows:16}] };
+  p.set(key, JSON.stringify(signal));
+  if (!disabled) p.set('TRANSPORT_MONTH_FIRST_ENABLED', 'true');
+  let version = '321';
+  const saved = [], reads = [];
+  const enqueue = s.ManualReportRefreshQueueService.enqueue;
+  s.ManualReportRefreshQueueService.enqueue = o => ({...enqueue(o),generationId:o.generationId});
+  s.SyncGenerationShadowService.record = () => ({recorded:true,eventKey:'ev'});
+  s.SyncGenerationForegroundDispatcher = { dispatchRecorded: () => ({ok:true,status:'published',
+    publication:{status:'published',event_key:'ev',generation_id:signal.token,source_data_version:'321',
+      publication_id:5,report_month:'10/2026',published_at:new Date(990000).toISOString(),...badAck}}) };
+  s.ReportService = { getReportDataVersion: () => version };
+  s.ManageService = { readManageData(name,start,end,limit,options) {
+    reads.push([name,start,end,limit,options.completeDateRange]);
+    if (versionRace) version = '322';
+    if (replaced) p.set(key,JSON.stringify({...signal,token:'new'}));
+    return {ok:true,headers:['Ngày'],completeDateRange:true,isLimited:!!limited,
+      rows:Array.from({length:531},(_,i)=>({rowIndex:i+2,values:['2026-10-01']}))};
+  }};
+  s.SupabaseBundleRepository = { upsertRows(table,rows) {
+    if (failedWrite) throw Error('retry');
+    saved.push(...rows);
+  }};
+  s.Utilities.formatDate = (_,tz,fmt)=>fmt==='yyyy-MM-dd'?'2026-10-31':'2026-10';
+  vm.runInContext(fs.readFileSync('ManageSyncService.gs','utf8'),s);
+  h.tick();
+  assert.ok(h.enqueues.includes('sheet:NL_Dau:EDIT'));
+  assert.equal(p.get(key+'_CONSUMED'),signal.token);
+  if (replaced) assert.equal(JSON.parse(p.get(key)).token,'new');
+  return {...h,saved,reads};
+}
+
+test('minute owner follows an exact publication with a complete month, including rows beyond 500', () => {
+  const h=publishedEdit();
+  assert.deepEqual(h.reads,[['NL_Dau','2026-10-01','2026-10-31',500,true]]);
+  assert.equal(h.saved.length,1);
+  assert.equal(h.saved[0].sheet_name,'2026:NL_Dau');
+  assert.equal(h.saved[0].filter_key,'month:2026-10');
+  assert.equal(h.saved[0].payload.rows.length,531);
+  assert.deepEqual(h.timeline.map(x=>x.event_name),['signal','queued','stage_started','published']);
+});
+
+test('month acceleration requires matching proof, permission, time, fresh signal and version', () => {
+  for(const arg of [{disabled:true},{sourceCost:45000},{versionRace:true},{replaced:true},{limited:true},
+    ...[{event_key:'other'},{generation_id:'other'},{status:'superseded'},{source_data_version:'320'},
+      {report_month:'10/2025'},{publication_id:null}].map(badAck=>({badAck}))]){
+    const h=publishedEdit(arg);
+    assert.equal(h.saved.length,0,JSON.stringify(arg));
+    assert.ok(!h.timeline.some(x=>x.event_name==='published'));
+  }
+  const h=publishedEdit({failedWrite:true});
+  assert.equal(h.timeline.at(-1).event_name,'failed');
+  assert.equal(h.saved.length,0);
 });

@@ -20,6 +20,28 @@ function send(res, status, body) {
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
 
+async function revokeCurrentSession(req, config) {
+  const access = accessTokenFromRequest(req);
+  const refresh = refreshTokenFromRequest(req);
+  if (!access && !refresh) return true;
+  const signal = AbortSignal.timeout(5000);
+  const request = (url, init) => fetch(url, { ...init, signal, redirect: 'error' });
+  const revoke = token => request(config.supabaseUrl + '/auth/v1/logout?scope=local', {
+    method: 'POST',
+    headers: { apikey: config.anonKey, Authorization: 'Bearer ' + token }
+  });
+  if (access) {
+    const result = await revoke(access);
+    if (result.ok) return true;
+    if (![401, 403].includes(result.status)) return false;
+  }
+  if (!refresh) return false;
+  // The access cookie can expire before the refresh cookie. Never send the
+  // replacement credentials back to a browser that requested logout.
+  const renewed = await refreshSession(request, config, refresh, httpError);
+  return (await revoke(renewed.access_token)).ok;
+}
+
 module.exports = async function handler(req, res) {
   if (!['GET', 'POST', 'DELETE'].includes(req.method)) return send(res, 405, { ok: false, error: 'Method not allowed.' });
   const config = runtimeConfig();
@@ -30,6 +52,9 @@ module.exports = async function handler(req, res) {
     if (req.method === 'DELETE') {
       assertSameOrigin(req, httpError);
       res.setHeader('Set-Cookie', clearedSessionCookies());
+      if (!await revokeCurrentSession(req, config).catch(() => false)) {
+        return send(res, 503, { ok: false, cookiesCleared: true, error: 'Đã xóa cookie nhưng chưa xác nhận thu hồi phiên trên máy chủ.' });
+      }
       return send(res, 200, { ok: true });
     }
     if (req.method === 'POST') {

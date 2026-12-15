@@ -24,11 +24,12 @@ Contract này chỉ tạo lớp **bằng chứng đọc và đối chiếu**:
 | `XL_ThuongQuanLy` | Bằng chứng các bậc KPI, thưởng gốc và thưởng sau kế thừa theo từng xe–dự án/tháng |
 | `SYS_AggThuongQLNhanSu` | Tổng thưởng quản lý sau kế thừa theo nhân sự/tháng để đối chiếu |
 | `DM_ThuongQuanLy` | Mã, điều kiện, mức thưởng và khoảng hiệu lực của quy tắc quản lý/tuyển dụng |
+| `DM_CheDoLuong` | Chế độ khoán theo nhân sự/kỳ để tách thưởng tính được và thưởng cộng vào lương |
 | `DM_NhanSu` | Người tuyển, nhân sự được tuyển, ngày vào và khoảng `Tính thưởng`–`Dừng thưởng` |
 
 `NL_NghiVanHanh` tuyệt đối không được chuyển thành nghỉ phép nhân sự. Các khoản thưởng, ứng, phạt, BHXH và số dư được giải thích bằng output đã xử lý trong `XL_LuongNhanSu`/`BC_BangLuong`; checkpoint này không sao chép lại công thức từ `IMP_ThuChi`, `NL_Phat`, `DM_BaoHiem` hoặc `NL_SoDuLuong`.
 
-Live audit ngày 23/09/2026: `BC_BangLuong`/`XL_LuongNhanSu` dùng header `Lương cứng / khoán`; `XL_LuongTheoXe` dùng `Tổng xe`, `Số lái tháng`, `Trừ KPI`, `KPI sau nghỉ`, `Lương chuyến thực`. Parser phải nhận alias theo header, không dựa vào vị trí cột. Với dòng `HỖN_HỢP`, `Đơn giá` rỗng có nghĩa đơn giá phụ thuộc từng ngày, không phải 0. Step D-A đã chứng minh phép tách theo ngày bằng `NL_TaiXe`, `SYS_AggTaiXeNgay` và `DM_LuongChuyen`; Step D-B đưa bằng chứng này vào read model server-only và vẫn đối chiếu về output tháng có thẩm quyền.
+Live audit ngày 23/09/2026: `BC_BangLuong`/`XL_LuongNhanSu` dùng header `Lương cứng / khoán`; `XL_LuongTheoXe` dùng `Tổng xe`, `Số lái tháng`, `Trừ KPI`, `KPI sau nghỉ`, `Lương chuyến thực`. Parser phải nhận alias theo header, không dựa vào vị trí cột. Trong cách tính cũ, dòng `HỖN_HỢP` có `Đơn giá` rỗng biểu thị đơn giá phụ thuộc từng ngày, không phải 0. Step D-A đã chứng minh phép tách theo ngày bằng `NL_TaiXe`, `SYS_AggTaiXeNgay` và `DM_LuongChuyen`; Step D-B đưa bằng chứng này vào read model server-only và vẫn đối chiếu về output tháng có thẩm quyền. Ngoại lệ Tràng Duệ từ 11/2026 dùng bình quân hai bậc theo mục 11; không được suy cách tính mới chỉ từ việc cột Đơn giá trống hay có số.
 
 ## 3. Khóa và trạng thái
 
@@ -64,7 +65,7 @@ Payload gồm:
 - `personnelCalculation`: output tương ứng từ `XL_LuongNhanSu`;
 - `salaryLines`: các dòng `XL_LuongTheoXe`, giữ riêng loại tính, xe, số chuyến, đơn giá, lương chuyến và điều chỉnh KPI;
 - `attendance`: các dòng nghỉ/ngày công từ `NL_ChamCong`;
-- `roleEvidence` `payroll-explanation-v6`: tuyển người đọc `DM_LichSuNhanSu`, chỉ đợt `Điều kiện thưởng=ĐỦ`; khoảng ngày là giao của tháng, ngày vào/nghỉ và tính/dừng thưởng. Mức tháng = quy tắc `TUYEN_DU_2_LAI`.`Số tiền/xe` / 2 có hiệu lực đầu tháng; chia số ngày thực của tháng, không giới hạn 30 ngày. Tổng raw làm tròn một lần đến 1.000 đồng; tiền từng đợt hiển thị làm tròn riêng. Đối chiếu `SYS_AggThuongTuyen`, sai/thiếu/đa nghĩa → needs_review; lỗi công thức/số không hợp lệ → dừng build, giữ cache trước. Thưởng khác giữ riêng. Version triển khai hiện hành do PROJECT_CONTEXT sở hữu.
+- `roleEvidence` `payroll-explanation-v6`: tuyển người đọc `DM_LichSuNhanSu`, chỉ đợt người được tuyển có `Điều kiện thưởng=ĐỦ`; khoảng ngày là giao của tháng, ngày vào/nghỉ và tính/dừng thưởng của người được tuyển, rồi giao với các đợt làm việc của người tuyển nội bộ theo mục 12. Mức tháng = quy tắc `TUYEN_DU_2_LAI`.`Số tiền/xe` / 2 có hiệu lực đầu tháng; chia số ngày thực của tháng, không giới hạn 30 ngày. Tổng raw làm tròn một lần đến 1.000 đồng; tiền từng khoảng hiển thị làm tròn riêng. Đối chiếu `SYS_AggThuongTuyen`, sai/thiếu/đa nghĩa → needs_review; lỗi công thức/số không hợp lệ → dừng build, giữ cache trước. Thưởng khác giữ riêng. Version triển khai hiện hành do PROJECT_CONTEXT sở hữu.
 - `reconciliation`: từng phép so sánh giữa output và báo cáo cuối cùng.
 
 Không trả raw row index, Spreadsheet ID, secret hoặc dữ liệu của nhân sự khác trong cùng response.
@@ -104,6 +105,7 @@ Không trả raw row index, Spreadsheet ID, secret hoặc dữ liệu của nhâ
 - Chỉ kỳ đúng một tháng được mở giải trình. Kỳ nhiều tháng/năm không được ghép bằng chứng từ nhiều kỳ.
 - Desktop dùng dialog căn giữa; mobile dùng bottom sheet. Cả hai cùng hiển thị tổng quan, chi tiết `1_LAI`/`NHIEU_LAI`, nghỉ phép/giảm trừ, thành phần lương, đối chiếu và cảnh báo.
 - Màn hình và ảnh xuất dùng chung `PayrollExplanation` và `payrollExplanationView`; frontend không có phép tính lương thứ hai. Chức năng sao chép đã được loại bỏ để giữ drawer gọn.
+- Bản sao `.is-exporting` dùng bố cục tài liệu cố định, độc lập media query của màn hình, để chiều cao đo trước capture khớp document html2canvas. Footer giữ padding riêng; chỉ thêm 2 px cho làm tròn biên. Bỏ qua khung 0×0 của phần tử ẩn khi đo chiều rộng, không coi viewport origin là nội dung của stage offscreen. Tick `Đã khớp` được đổi từ SVG sang ký tự HTML có màu rõ trong clone; SVG và nhãn truy cập của giao diện thật giữ nguyên. Không sửa tiền hoặc trạng thái để phục vụ xuất ảnh.
 - Tháng hiện tại ghi `Tạm tính đến …`; tháng trước ghi `Kỳ đã qua`; không dùng `Đã chốt`.
 - Cột action có `data-export-hidden`, không xuất hiện trong ảnh bảng lương hoặc CSV.
 - Icon action là mắt 24px nhưng vùng chạm vẫn 44px; không được làm hàng Bảng Lương cao hơn quy chuẩn Báo cáo.
@@ -216,3 +218,48 @@ Các warning code hiện hành:
 - `DAILY_TRIP_TOTAL_MISMATCH`, `DAILY_SALARY_TOTAL_MISMATCH`.
 
 Bất kỳ warning nào làm bundle nhân sự chuyển `needs_review`. Bundle JSONB hiện hữu chứa được payload mở rộng nên Step D-B không tạo migration Supabase mới, không thay đổi bảng hoặc quyền. Đồng bộ trả thêm số dòng hỗn hợp theo ngày đã khớp/cần kiểm tra để vận hành quan sát được.
+
+## 11. Tràng Duệ từ 11/2026 — bình quân hai bậc theo xe
+
+Đối chiếu read-only `XL_LuongTheoXe!J2` ngày 01/12/2026 xác nhận nhánh riêng cho Tràng Duệ từ 01/11/2026, áp dụng cả dòng một lái, nhiều lái và hỗn hợp. Các nhóm khác và kỳ trước giữ cách tính cũ.
+
+- Loại `1_LAI` dùng bậc một lái; `NHIEU_LAI` và `HỖN_HỢP` dùng bậc nhiều lái; loại trống/khác theo `Số lái tháng` như công thức nguồn.
+- Lọc quy tắc `DM_LuongChuyen` đúng nhóm/loại và hiệu lực giao tháng, sắp `Từ` tăng dần. Cấu hình đã xác minh có hai bậc; mốc gốc lấy cột `Đến` bậc đầu, giá thấp/cao lấy bậc đầu/cuối. Thiếu/trùng cấu hình phải `needs_review`.
+- Đọc thêm `DM_PhanCongXe`. Chọn ngày chuyển muộn nhất trong tháng, đúng xe/nhóm, có nguồn kế thừa và kiểu khác rỗng/`Không`. Công thức lấy dòng đầu tại ngày đó; read model từ chối khóa có nhiều dòng để tránh đoán.
+- Chỉ kiểu `Chuyến + giảm KPI` được giảm ngưỡng bằng tổng `SYS_AggTaiXeNgay.Tổng chuyến` đúng tháng/xe/nhóm nguồn và ngày nhỏ hơn ngày chuyển. Kiểu khác có chuyến giảm ngưỡng bằng 0.
+- Ngưỡng còn lại = `MAX(0, mốc gốc − Trừ KPI − chuyến kế thừa)`; không lấy nguyên `KPI sau nghỉ` vì cột đó chưa trừ chuyến kế thừa.
+- Đơn giá bình quân = `(MIN(Tổng xe, ngưỡng còn lại) × giá thấp + MAX(0, Tổng xe − ngưỡng còn lại) × giá cao) / Tổng xe`; khi Tổng xe ≤ 0, công thức nguồn dùng giá thấp.
+- Lương chuyến cá nhân = `ROUND(Cá nhân × bình quân chưa làm tròn, 0)`. Nhánh này không cắt Tổng xe theo ngày nghỉ việc. `Lương chuyến thực` và kết quả `BC_BangLuong` vẫn là số authoritative, không ghi lại Sheet.
+
+Payload v6 mở rộng tùy chọn `salaryLine.progressiveBasis` chứa các bậc, ngưỡng, chuyến kế thừa, ngày/nhóm chuyển, bình quân và lương đã làm tròn. `rate` là bình quân dùng thực tế, không dùng giá biên ở cột I. UI ghi rõ `≈ … đ/chuyến · bình quân`, hiển thị cơ sở hai bậc và không trình bày bảng tách đơn giá một lái/nhiều lái của phương pháp cũ. Payload v6 cũ không có trường này vẫn đọc được.
+
+Chi tiết ngày vẫn kiểm chứng nguồn/khóa số lái/tổng chuyến, nhưng mọi ngày của cùng dòng xe dùng chung bình quân tháng. Tổng tiền đối chiếu làm tròn một lần; giá và tiền hiển thị từng ngày có thể có sai số cộng do làm tròn. `resolveDailyTripSalary` dùng cùng bằng chứng, không quay lại giá biên khi nhánh này thiếu/không khớp.
+
+Các mã bổ sung: `PROGRESSIVE_RULES_INVALID`, `PROGRESSIVE_TRIPS_INVALID`, `PROGRESSIVE_SALARY_MISMATCH`, `INHERITANCE_SOURCE_MISSING`, `INHERITANCE_AMBIGUOUS`, `INHERITANCE_AGGREGATE_AMBIGUOUS`. Giữ nguyên version v6, không migration/schema/quyền mới. Không sửa cảnh báo thưởng tuyển hoặc kỳ lịch sử để ép khớp.
+
+## 12. Thời gian làm việc của người tuyển
+
+Đối chiếu trực tiếp công thức `SYS_AggThuongTuyen!A2` ngày 03/12/2026 xác nhận:
+
+- Người tuyển là nội bộ nếu có `DM_LichSuNhanSu.Ngày vào` không rỗng và ngày vào sớm nhất không sau cuối tháng. Trước tháng bắt đầu làm việc, hoặc khi không có đợt ngày vào, công thức vẫn coi là người tuyển ngoài.
+- Với người tuyển nội bộ, giao mỗi khoảng thưởng của người được tuyển với từng đợt `Ngày vào`–`Ngày nghỉ` của chính người tuyển; ngày nghỉ được tính bao gồm. Không dùng danh mục nhân sự hiện tại thay lịch sử, không dùng điều kiện thưởng của đợt người tuyển để loại thời gian làm việc.
+- Khoảng trống giữa hai đợt không tạo thưởng. Mỗi phần giao hiển thị thành một dòng có khoảng ngày thật; cùng người được tuyển có nhiều khoảng vẫn chỉ được đếm một người trên thẻ tổng quan.
+- Ngày không hợp lệ, ngày nghỉ trước ngày vào, khóa người tuyển va chạm hoặc các đợt chồng ngày trong tháng phải fail closed với `RECRUITER_EMPLOYMENT_INVALID`/`RECRUITER_EMPLOYMENT_AMBIGUOUS`, không cộng trùng hoặc âm thầm khử trùng để ép matched.
+- `resolveDailyDriverLabor` dùng cùng khoảng lịch sử cho thưởng tuyển tài xế, độc lập khoảng hiện tại của dòng `XL_LuongNhanSu`; lỗi khoảng thưởng làm chi phí ngày `available=false`, `value=0` cùng reason code. Không thay cách tính lương chuyến hoặc lương cứng.
+- Giữ tổng raw rồi làm tròn một lần đến 1.000 đồng, đối chiếu SYS và tiền cuối BC_BangLuong. Không ghi Sheet, không migration/version payload mới.
+
+## 13. Chế độ lương theo kỳ
+
+Nhánh thưởng `SYS_LuongNhanSu!Z2` được đối chiếu trực tiếp ngày 03/12/2026. Candidate 3A đọc bắt buộc `DM_CheDoLuong` bằng header (Nhân sự, Chế độ lương, Hiệu lực từ, Hiệu lực đến), không tính lại mức khoán hoặc sửa tiền nguồn:
+
+- Chọn theo tên và khoảng hiệu lực giao tháng, gồm ngày đầu/cuối. Chỉ cần giao một ngày thì nhánh thưởng áp dụng cho cả tháng theo công thức nguồn; không chia thưởng theo số ngày chế độ.
+- `Khoán + thưởng`: KPI quản lý cộng vào lương bằng 0, chỉ cộng thưởng tuyển tính được.
+- `Lương khoán`: KPI và thưởng tuyển cộng vào lương đều bằng 0.
+- Không có dòng hiệu lực: giữ nguyên cách giải trình hiện hữu. Các nhánh thưởng khác từ IMP_ThuChi vẫn ngoài phạm vi tái lập; không tự bù khoản lệch để ép matched.
+- Vẫn giữ và đối chiếu bằng chứng KPI trước/sau kế thừa, thưởng tuyển và các tổng SYS. Chế độ khoán không che lệch nguồn hoặc lệch tiền cuối.
+- Công thức Sheet chọn dòng đầu nếu nhiều dòng giao tháng; candidate từ chối phụ thuộc thứ tự: nhiều dòng cùng tháng (kể cả hai đoạn ngày rời nhau) hoặc tên va chạm → `SALARY_MODE_AMBIGUOUS`. Ngày trống/sai/đảo hoặc chế độ chưa hỗ trợ → `SALARY_MODE_INVALID`. Không đoán ngày trống là vô hạn. Dòng cùng nhân sự có ngày không hợp lệ không chứng minh được ngoài kỳ nên phải cảnh báo cả khi chưa xác định tháng áp dụng.
+- Thiếu sheet, thiếu/trùng header hoặc lỗi công thức: dừng build, giữ cache trước theo contract đồng bộ. Đã có nguồn catalog này trong cơ chế invalidation hiện hữu; không đổi queue/trigger.
+
+Payload v6 mở rộng tùy chọn `roleEvidence.salaryMode` (status/name/effectiveFrom/effectiveTo/source/reason), `payableManagementBonusTotal` và `payableRecruitmentBonusTotal`. Raw totals giữ nguyên; `explainedRewardTotal` là tổng thực hưởng được giải thích. Khi chế độ đa nghĩa/không hợp lệ, hai tổng thực hưởng, tổng giải thích và chênh lệch là `null`; UI ghi **Chưa xác định**, không đổi thành 0 đồng. Chỉ thêm bằng chứng chế độ khi có dòng áp dụng hoặc lỗi cấu hình của nhân sự đó; payload không có chế độ giữ cách hiển thị cũ. Phiên bản v6/bảng Supabase/quyền giữ nguyên. Cửa sổ shared HEAD phải xét cả reader Production cũ và read model dùng chung; trạng thái rollout do PROJECT_CONTEXT sở hữu.
+
+3A không thay `resolveDailyDriverLabor` và không giải quyết provenance lương đã chốt. Khác biệt snapshot lịch sử vẫn `needs_review`, không tự chuyển matched chỉ vì có số đã chốt.

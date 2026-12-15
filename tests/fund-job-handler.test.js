@@ -66,7 +66,8 @@ test('Fund execution preserves job replay metadata, payload, sync scope, and res
     '2026', transactions, { jobId: 'job-fund-1', idempotencyKey: 'fund-request-1' }
   ]]);
   assert.deepEqual(JSON.parse(JSON.stringify(loaded.calls.syncs)), [['2026', transactions]]);
-  assert.deepEqual(JSON.parse(JSON.stringify(result)), { ok: true, inserted: 2, supabaseSync: { ok: true, synced: 4 } });
+  assert.equal(new Date(result.fundCommittedAt).toISOString(), result.fundCommittedAt);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { ok: true, fundCommittedAt: result.fundCommittedAt, inserted: 2, supabaseSync: { ok: true, synced: 4 } });
 });
 
 test('Fund execution verifies the queued workbook before any financial write', () => {

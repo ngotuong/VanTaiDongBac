@@ -19,6 +19,7 @@ var FundLoanRepository = (function () {
     // Formula repair belongs to an explicitly approved migration, not a write.
     var rootFormula = String(sheet.getRange(2, FILTER_COLUMN).getFormula() || '');
     if (!/^\s*=\s*ARRAYFORMULA\s*\(/i.test(rootFormula)) throw new Error('Thiếu công thức mảng lọc khoản vay; cần migration riêng.');
+    if (options.assertTarget) options.assertTarget(sheet, targetRow, [row], false, options.reservedRow);
     if (options.jobId) sheet.getRange(targetRow, 1).setNote('VTDB_JOB:' + String(options.jobId).trim());
     sheet.getRange(targetRow, 1, 1, row.length).setValues([row.map(function (value) { return typeof value === 'string' && /^\s*=/.test(value) ? "'" + value : value; })]);
     sheet.getRange(targetRow, 2).setNumberFormat('dd/MM/yyyy');

@@ -85,7 +85,7 @@ test('Cashflow parity includes debt balances and guarded CAIDAT first-use settin
   assert.match(source,/item\.partner !== debtPartner/);
   assert.match(source,/Phải thu/);
   assert.match(source,/Phải trả/);
-  assert.match(source,/const netDebtLabel = netDebt > 0 \? 'Tổng thu' : netDebt < 0 \? 'Tổng trả' : 'Cân bằng'/);
+  assert.match(source,/const netDebtLabel = netDebt > 0 \? 'Phải thu ròng' : netDebt < 0 \? 'Phải trả ròng' : 'Cân bằng'/);
   assert.match(source,/<small>Phải thu:<\/small><strong>/);
   assert.match(source,/<small>Phải trả:<\/small><strong>/);
   assert.match(source,/<\/div>\s*\{props\.debtMode \? \(\s*<div className="cashflow-debt-toolbar">/);
@@ -120,7 +120,7 @@ test('C3 Cashflow restores the C2 golden surface instead of the rejected redesig
   assert.match(source,/id="cashflowView" className="view active cashflow-c2"/);
   for(const token of ['fundTabsBar','sub-tabs-bar app-sticky-tabs','fund-kpi-grid','fund-export-card','cashflow-filter-search-input','fund-transactions-scroll','fund-loan-history-head','fund-catalog-chips','fund-catalog-form','fundTransactionAddDrawer','fundLoanPaymentDrawer','fundCategoryDetailDrawer'])assert.match(source,new RegExp(token));
   for(const label of ['Tổng quan','Danh sách thu chi','Khoản vay','Danh mục','Báo cáo thu chi','TỔNG THU TRONG KỲ','Số dư hiện tại','Người Thu/Chi','Nơi vay'])assert.match(source,new RegExp(label));
-  assert.match(source,/const PAGE_SIZE = 20/);assert.match(source,/startDate && date < startDate/);assert.match(source,/exportCardAsImage/);assert.match(source,/Trả gốc/);
+  assert.match(source,/const PAGE_SIZE = TABLE_PAGE_SIZE/);assert.match(source,/startDate && date < startDate/);assert.match(source,/exportCardAsImage/);assert.match(source,/Trả gốc/);
   assert.doesNotMatch(source,/className="cashflow-module"|cashflow-header|cashflow-modal-backdrop|cashflow-card/);
   assert.match(css,/\.cashflow-c2 \.cashflow-icon-button \{ min-width: 44px/);assert.match(css,/\.cashflow-drawer-backdrop \{ display: block/);assert.match(css,/@media \(max-width: 640px\)/);
 });

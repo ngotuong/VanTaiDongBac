@@ -168,15 +168,38 @@ var FundService = (function () {
 
   function fundLoanReadContext_(ss) {
     return { repository: FundLoanRepository, spreadsheet: ss, sheetName: LOAN_SHEET_NAME, clean: clean_, normalizeHeader: normalizeHeader_,
-      parseDate: parseDate_, parseNumber: parseNumber_, normalizeMonth: normalizeMonthKey_, monthPeriod: monthPeriod_, buildMonths: buildMonths_,
+      parseDate: parseDate_, parseNumber: parseNumber_, parseLoanAmount: parseLoanAmount_, normalizeMonth: normalizeMonthKey_, monthPeriod: monthPeriod_, buildMonths: buildMonths_,
       formatDate: function (date, pattern) { return Utilities.formatDate(date, APP_CONFIG.timezone, pattern); } };
+  }
+
+  function getFundLoanOverviewFromSnapshot(filter, snapshot, options) {
+    var context = fundLoanReadContext_(null), formats = options && options.loanDateFormats;
+    if (formats) context.formatDate = function (date, pattern) {
+      var key = APP_CONFIG.timezone + '|' + date.getTime() + '|' + pattern;
+      if (!Object.prototype.hasOwnProperty.call(formats, key)) formats[key] = Utilities.formatDate(date, APP_CONFIG.timezone, pattern);
+      return formats[key];
+    };
+    return FundLoanService.getOverviewFromRows(filter || {}, snapshot.loans, context);
+  }
+
+  function fundWriterLock_(ss) {
+    var local = LockService.getScriptLock();
+    if (typeof FundWriteGate !== 'undefined') {
+      assertFundWriteZone_(ss);
+      return coordinatedFundLock_(local, FundWriteGate);
+    }
+    // Workbooks not yet enrolled retain their existing locking policy.
+    if (PropertiesService.getScriptProperties().getProperty('FUND_WRITE_GATE_REQUIRED') === 'true') {
+      throw Error('Thiếu thư viện điều phối ghi Quỹ. Dừng ghi.');
+    }
+    return local;
   }
 
   function addFundLoan(year, payload, writeContext) {
     var ss = getFundSpreadsheet_(year);
     var sheet = ss.getSheetByName(LOAN_SHEET_NAME);
     if (!sheet) throw new Error('Không tìm thấy sheet khoản vay: ' + LOAN_SHEET_NAME);
-    var lock = LockService.getScriptLock();
+    var lock = fundWriterLock_(ss);
     lock.waitLock(30000);
     try {
       var context = fundLoanWriteContext_(ss, sheet);
@@ -194,7 +217,7 @@ var FundService = (function () {
     var ss = getFundSpreadsheet_(year);
     var sheet = ss.getSheetByName(LOAN_SHEET_NAME);
     if (!sheet) throw new Error('Không tìm thấy sheet khoản vay: ' + LOAN_SHEET_NAME);
-    var lock = LockService.getScriptLock();
+    var lock = fundWriterLock_(ss);
     lock.waitLock(30000);
     try {
       var context = fundLoanWriteContext_(ss, sheet);
@@ -203,9 +226,7 @@ var FundService = (function () {
       var replay = FundLoanService.findReplay(context);
       if (replay) { bumpFundDataVersion_(); return replay; }
       FundLoanService.buildPaymentRow(payload, context);
-      var snapshot = FundLoanService.readRows({ repository: FundLoanRepository, spreadsheet: ss, sheetName: LOAN_SHEET_NAME,
-        clean: clean_, parseDate: parseDate_, parseNumber: parseNumber_, normalizeHeader: normalizeHeader_,
-        formatDate: function (date, pattern) { return Utilities.formatDate(date, APP_CONFIG.timezone, pattern); } });
+      var snapshot = FundLoanService.readRows(fundLoanReadContext_(ss));
       var verified = FundLoanService.assertPaymentAllowed(payload, snapshot, context);
       var safePayload = {};
       Object.keys(payload || {}).forEach(function (key) { safePayload[key] = payload[key]; });
@@ -222,7 +243,7 @@ var FundService = (function () {
   function fundLoanWriteContext_(ss, sheet) {
     return { repository: FundLoanRepository, sheet: sheet, sheetName: LOAN_SHEET_NAME, clean: clean_, normalizeHeader: normalizeHeader_, parseDate: parseDate_, parseNumber: parseNumber_,
       buildVoucher: function (date) { return nextLoanVoucher_(ss, sheet, date); },
-      appendOptions: { getAppendRow: getAppendRow_ } };
+      appendOptions: { assertTarget: assertFundAppendTarget_, getAppendRow: getAppendRow_ } };
   }
 
   function getFundFormOptions(year, forceRefresh) {
@@ -375,10 +396,13 @@ var FundService = (function () {
     };
   }
 
-  function readTransactionSourcePage(year, startRow) {
-    var ss = measureSourceRead_('transactionPage', 'openWorkbook', function () { return getFundSpreadsheet_(year); });
+  function readTransactionSourcePage(year, startRow, capturePageSize, reader) {
+    var ss = measureSourceRead_('transactionPage', 'openWorkbook', function () {
+      return workerFundSpreadsheet_(year, reader);
+    });
     return FundTransactionRepository.readSnapshot(ss, {
-      sheetName: TRANSACTION_SHEET_NAME, headers: TRANSACTION_HEADERS, normalizeHeader: normalizeHeader_, startRow: startRow, pageSize: 200,
+      sheetName: TRANSACTION_SHEET_NAME, headers: TRANSACTION_HEADERS, normalizeHeader: normalizeHeader_, startRow: startRow,
+      pageSize: capturePageSize === 5000 || capturePageSize === 1000 ? capturePageSize : 200, capturePageSize: capturePageSize,
       measure: function (phase, work) { return measureSourceRead_('transactionPage', phase, work); }
     });
   }
@@ -411,7 +435,7 @@ var FundService = (function () {
       throw new Error('Không tìm thấy sheet Thu chi: ' + TRANSACTION_SHEET_NAME);
     }
 
-    var lock = LockService.getScriptLock();
+    var lock = fundWriterLock_(ss);
     lock.waitLock(30000);
     try {
       if (writeContext && writeContext.jobId) {
@@ -434,9 +458,10 @@ var FundService = (function () {
           FundTransactionService.assertNewVoucherRows(durableRows, durableContext);
           journal = FundWriteIntentRepository.prepare(sheet, writeContext.jobId, intent, durableRows, { transaction: true }, getAppendRow_);
         }
-        FundWriteIntentRepository.verifyRows(sheet, journal);
-        var range = FundTransactionRepository.appendRows(sheet, FundWriteIntentRepository.rows(journal), {
-          getAppendRow: getAppendRow_, reservedRow: journal.firstRow,
+        var range = FundWriteIntentRepository.verifyRows(sheet, journal)
+          ? { firstRow: journal.firstRow, lastRow: journal.firstRow + journal.rows.length - 1 }
+          : FundTransactionRepository.appendRows(sheet, FundWriteIntentRepository.rows(journal), {
+          assertTarget: assertFundAppendTarget_, getAppendRow: getAppendRow_, reservedRow: journal.firstRow,
           buildDebtFormula: buildDebtFormula_, buildFilterFormula: buildFilterFormula_,
           flush: function () { SpreadsheetApp.flush(); }, warn: function (message, error) { console.warn(message, error); }
         });
@@ -452,7 +477,7 @@ var FundService = (function () {
       var context = fundTransactionWriteContext_();
       context.spreadsheet = ss;
       context.sheet = sheet;
-      context.appendOptions = { getAppendRow: getAppendRow_, buildDebtFormula: buildDebtFormula_, buildFilterFormula: buildFilterFormula_,
+      context.appendOptions = { assertTarget: assertFundAppendTarget_, getAppendRow: getAppendRow_, buildDebtFormula: buildDebtFormula_, buildFilterFormula: buildFilterFormula_,
         flush: function () { SpreadsheetApp.flush(); }, warn: function (message, error) { console.warn(message, error); } };
       var result = FundTransactionService.addTransactions(preparedPayloads, writeContext, context);
       if (result.idempotentReplay) return result;
@@ -469,7 +494,7 @@ var FundService = (function () {
     var ss = getFundSpreadsheet_(year);
     var sheet = ss.getSheetByName(TRANSACTION_SHEET_NAME);
     if (!sheet) throw new Error('Không tìm thấy sheet Thu chi: ' + TRANSACTION_SHEET_NAME);
-    var lock = LockService.getScriptLock();
+    var lock = fundWriterLock_(ss);
     lock.waitLock(30000);
     try {
       return assignTransactionVouchers_(ss, sheet, safePayloads);
@@ -488,7 +513,7 @@ var FundService = (function () {
     var ss = getFundSpreadsheet_(year);
     var sheet = ss.getSheetByName(TRANSACTION_SHEET_NAME);
     if (!sheet) throw new Error('Không tìm thấy sheet Thu chi: ' + TRANSACTION_SHEET_NAME);
-    var lock = LockService.getScriptLock();
+    var lock = fundWriterLock_(ss);
     lock.waitLock(30000);
     try {
       var intent = { rowIndex: rowNumber, payment: payload || {} };
@@ -518,7 +543,7 @@ var FundService = (function () {
           paymentAmount: prepared.paymentAmount, expectedRemainingDebt: prepared.expectedRemainingDebt
         }, getAppendRow_);
       }
-      context.appendOptions = { getAppendRow: getAppendRow_, reservedRow: journal.firstRow,
+      context.appendOptions = { assertTarget: assertFundAppendTarget_, getAppendRow: getAppendRow_, reservedRow: journal.firstRow,
         buildDebtFormula: buildDebtFormula_, buildFilterFormula: buildFilterFormula_,
         flush: function () { SpreadsheetApp.flush(); }, warn: function (message, error) { console.warn(message, error); } };
       if (!FundWriteIntentRepository.verifyRows(sheet, journal)) {
@@ -557,7 +582,7 @@ var FundService = (function () {
       throw new Error('Không tìm thấy sheet Thu chi: ' + TRANSACTION_SHEET_NAME);
     }
 
-    var lock = LockService.getScriptLock();
+    var lock = fundWriterLock_(ss);
     lock.waitLock(30000);
     try {
       var context = fundTransactionWriteContext_();
@@ -579,7 +604,7 @@ var FundService = (function () {
       throw new Error('Không tìm thấy sheet Thu chi: ' + TRANSACTION_SHEET_NAME);
     }
 
-    var lock = LockService.getScriptLock();
+    var lock = fundWriterLock_(ss);
     lock.waitLock(30000);
     try {
       var context = fundTransactionWriteContext_();
@@ -609,20 +634,43 @@ var FundService = (function () {
     if (!rowCount) return [];
     var displayValues = measure('display', function () { return sheet.getRange(startRow, 1, rowCount, lastCol).getDisplayValues(); });
     var rawDateValues = measure('dates', function () { return sheet.getRange(startRow, columns.date + 1, rowCount, 1).getValues(); });
+    return getOverviewTransactionsFromPage({ headers: headerValues, startRow: startRow,
+      displayValues: displayValues, rawDateValues: rawDateValues });
+  }
+
+  function getOverviewTransactionsFromPage(snapshot, options) {
+    if (snapshot.empty) return [];
+    var columns = getTransactionColumns_(snapshot.headers);
+    var startRow = snapshot.startRow || 2;
+    var displayValues = snapshot.displayValues;
+    var rawDateValues = snapshot.rawDateValues;
     var rows = [];
+    // Worker-owned, invocation-local strings only; never cache UTC date fields.
+    var dateFormats = options && options.dateFormats;
+    function formattedDate(date) {
+      var key = APP_CONFIG.timezone + '|' + date.getTime();
+      if (!Object.prototype.hasOwnProperty.call(dateFormats, key)) {
+        var iso = Utilities.formatDate(date, APP_CONFIG.timezone, 'yyyy-MM-dd');
+        dateFormats[key] = /^\d{4}-\d{2}-\d{2}$/.test(iso)
+          ? { date: iso, month: iso.slice(0, 7), label: iso.slice(5, 7) + '/' + iso.slice(0, 4) }
+          : { date: iso, month: Utilities.formatDate(date, APP_CONFIG.timezone, 'yyyy-MM'), label: Utilities.formatDate(date, APP_CONFIG.timezone, 'MM/yyyy') };
+      }
+      return dateFormats[key];
+    }
     displayValues.forEach(function (row, index) {
       if (!row.slice(0, TRANSACTION_HEADERS.length).some(function (cell) { return clean_(cell); })) return;
       var dateObj = parseDate_(rawDateValues[index][0], row[columns.date]);
+      var formatted = dateObj && dateFormats ? formattedDate(dateObj) : null;
       var incomeCategory = clean_(row[columns.income]);
       var expenseCategory = clean_(row[columns.expense]);
       rows.push({
         rowIndex: index + startRow,
         voucher: columns.voucher >= 0 ? clean_(row[columns.voucher]) : '',
         dateObj: dateObj,
-        date: dateObj ? Utilities.formatDate(dateObj, APP_CONFIG.timezone, 'yyyy-MM-dd') : clean_(row[columns.date]),
+        date: formatted ? formatted.date : dateObj ? Utilities.formatDate(dateObj, APP_CONFIG.timezone, 'yyyy-MM-dd') : clean_(row[columns.date]),
         dateText: clean_(row[columns.date]),
-        month: dateObj ? Utilities.formatDate(dateObj, APP_CONFIG.timezone, 'yyyy-MM') : '',
-        monthLabel: dateObj ? Utilities.formatDate(dateObj, APP_CONFIG.timezone, 'MM/yyyy') : '',
+        month: formatted ? formatted.month : dateObj ? Utilities.formatDate(dateObj, APP_CONFIG.timezone, 'yyyy-MM') : '',
+        monthLabel: formatted ? formatted.label : dateObj ? Utilities.formatDate(dateObj, APP_CONFIG.timezone, 'MM/yyyy') : '',
         type: incomeCategory ? 'Thu' : (expenseCategory ? 'Chi' : ''),
         category: incomeCategory || expenseCategory,
         incomeCategory: incomeCategory,
@@ -700,13 +748,16 @@ var FundService = (function () {
   function readLoanRows_(ss, page) {
     function measure(phase, work) { return page ? measureSourceRead_('overviewLoans', phase, work) : work(); }
     var sheet = measure('getSheet', function () { return ss.getSheetByName(LOAN_SHEET_NAME); });
-    if (!sheet || measure('emptyCheck', function () { return sheet.getLastRow(); }) < 2) return [];
+    if (!sheet) return [];
     var lastRow = measure('lastRow', function () { return sheet.getLastRow(); });
+    if (lastRow < 2) return [];
     var startRow = page ? page.startRow : 2;
-    var rowCount = page ? Math.min(page.limit, Math.max(0, lastRow - startRow + 1)) : lastRow - 1;
+    var lastCol = measure('lastColumn', function () { return Math.max(sheet.getLastColumn(), 14); });
+    // Keep wide sheets on the original page size. Read at most 19,200 cells in compact mode.
+    var limit = page && page.compactLoans && lastCol <= 16 ? 1200 : page && page.limit;
+    var rowCount = page ? Math.min(limit, Math.max(0, lastRow - startRow + 1)) : lastRow - 1;
     if (page) page.nextRow = startRow + rowCount <= lastRow ? startRow + rowCount : 0;
     if (!rowCount) return [];
-    var lastCol = measure('lastColumn', function () { return Math.max(sheet.getLastColumn(), 14); });
     var values = measure('display', function () { return sheet.getRange(startRow, 1, rowCount, lastCol).getDisplayValues(); });
     var rawDates = measure('dates', function () { return sheet.getRange(startRow, 2, rowCount, 1).getValues(); });
     var rows = [];
@@ -725,7 +776,7 @@ var FundService = (function () {
         rawType: clean_(row[2]),
         method: clean_(row[3]),
         partner: clean_(row[4]),
-        amount: parseNumber_(row[5]),
+        amount: parseLoanAmount_(row[5], index + startRow),
         amountText: clean_(row[5]),
         termMonths: parseNumber_(row[6]),
         annualRate: parseNumber_(row[7]),
@@ -864,15 +915,16 @@ var FundService = (function () {
     };
   }
 
-  function readOverviewSourcePage(year, part, startRow, limit) {
+  function readOverviewSourcePage(year, part, startRow, limit, reader) {
     var scope = part === 'transactions' ? 'overviewTransactions' : part === 'loans' ? 'overviewLoans' : 'overviewSettings';
-    var ss = measureSourceRead_(scope, 'openWorkbook', function () { return getFundSpreadsheet_(year); });
+    var ss = measureSourceRead_(scope, 'openWorkbook', function () { return workerFundSpreadsheet_(year, reader); });
     if (part === 'settings') return { rows: measureSourceRead_(scope, 'settings', function () { return readFundSettings_(ss); }), nextRow: 0 };
     if (!measureSourceRead_(scope, 'sourceCheck', function () { return ss.getSheetByName(part === 'transactions' ? TRANSACTION_SHEET_NAME : LOAN_SHEET_NAME); })) {
       throw new Error('Fund overview source sheet missing: ' + part);
     }
     var page = { startRow: Math.max(2, startRow), limit: Math.max(1, Math.min(200, limit)), nextRow: 0 };
     var rows;
+    if (part === 'loans' && reader && reader.compactLoans) page.compactLoans = true;
     if (part === 'transactions') rows = readFundTransactions_(ss, page);
     else if (part === 'loans') rows = readLoanRows_(ss, page);
     else throw new Error('Unknown Fund overview source: ' + part);
@@ -1029,6 +1081,18 @@ var FundService = (function () {
     });
   }
 
+  // The worker owns this handle for one invocation. Never reuse sheet data.
+  function workerFundSpreadsheet_(year, reader) {
+    if (!reader) return getFundSpreadsheet_(year);
+    var id = resolveFundSpreadsheetId_(year);
+    if (reader.book && reader.id === id && reader.year === year) return reader.book;
+    var book = SpreadsheetApp.openById(id);
+    reader.id = id;
+    reader.year = year;
+    reader.book = book;
+    return book;
+  }
+
   function getFundSpreadsheet_(year) {
     var spreadsheetId = resolveFundSpreadsheetId_(year);
     return SpreadsheetApp.openById(spreadsheetId);
@@ -1036,6 +1100,23 @@ var FundService = (function () {
 
   function buildTransactionRow_(payload, voucherSeed, voucherIndex) {
     return FundTransactionService.buildRow(payload || {}, voucherSeed, voucherIndex, fundTransactionWriteContext_());
+  }
+
+  // The date column locates a candidate, not proof that the row is empty.
+  function assertFundAppendTarget_(sheet, firstRow, rows, transaction, reserved) {
+    var target = sheet.getRange(firstRow, 1, rows.length, transaction ? 13 : 12);
+    var values = target.getValues();
+    var formulas = target.getFormulas();
+    var notes = sheet.getRange(firstRow, 1, rows.length, 1).getNotes();
+    values.forEach(function (row, i) {
+      var occupied = row.some(function (cell, j) {
+        if (transaction && (j === 10 || (j === 12 && rows[i][9] !== 'Có'))) return false;
+        return formulas[i][j] || (cell !== '' && cell !== null && !(j === 11 && cell === false));
+      });
+      if (occupied || (!reserved && notes[i][0])) {
+        throw new Error('REQUIRES_RECONCILIATION: Dòng ' + (firstRow + i) + ' không trống. Kiểm tra trước khi ghi.');
+      }
+    });
   }
 
   function getAppendRow_(sheet) {
@@ -1323,6 +1404,18 @@ var FundService = (function () {
     return date ? Utilities.formatDate(date, APP_CONFIG.timezone, 'yyyy-MM-dd') : '';
   }
 
+  function parseLoanAmount_(value, rowIndex) {
+    var text = clean_(value);
+    if (!text) return 0;
+    var numeric = text.replace(/\s/g, '').replace(/^[₫đĐ]|[₫đĐ]$/, '');
+    var amount = parseNumber_(numeric);
+    if (!/^[+-]?(?:\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)$/.test(numeric) ||
+        !isFinite(amount)) {
+      throw new Error('Số tiền không hợp lệ tại ' + LOAN_SHEET_NAME + '!F' + rowIndex + '. Vui lòng kiểm tra dữ liệu nguồn.');
+    }
+    return amount;
+  }
+
   function parseNumber_(value) {
     var text = clean_(value).replace(/[₫đĐ\s]/g, '');
     if (!text) return 0;
@@ -1366,6 +1459,8 @@ var FundService = (function () {
     getFundFormOptions: getFundFormOptions,
     getFundCatalog: getFundCatalog,
     getFundLoanOverview: getFundLoanOverview,
+    getFundLoanOverviewFromSnapshot: getFundLoanOverviewFromSnapshot,
+    getOverviewTransactionsFromPage: getOverviewTransactionsFromPage,
     getFundOverviewFromSnapshot: getFundOverviewFromSnapshot,
     readOverviewSourcePage: readOverviewSourcePage,
     getFundOverview: getFundOverview,

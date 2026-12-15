@@ -23,7 +23,7 @@ test('business read modules bypass only browser cache during silent revalidation
   [dashboard, report, manage, catalog, cashflow].forEach((source) => assert.match(source, /useVisibleRevalidation/));
   assert.match(dashboard, /requestDashboard\(workbook\.year, false, true\)/);
   assert.match(report, /requestReport\(workbook\.year, target\.mode, target\.fromMonth, target\.toMonth, false, true\)/);
-  assert.match(manage, /requestManage\(year,target\.sheet,target\.startDate,target\.endDate,false,true\)/);
+  assert.match(manage, /requestManage\(year,\s*target\.sheet,\s*target\.startDate,\s*target\.endDate,\s*false,\s*true\)/);
   assert.match(catalog, /requestCatalog\(year,target,false,true\)/);
   assert.match(cashflow, /readSurface<[\s\S]*false, true/);
 });

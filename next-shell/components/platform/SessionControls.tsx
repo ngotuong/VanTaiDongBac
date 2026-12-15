@@ -33,6 +33,10 @@ export function LoginGate({ supabaseUrl, anonKey }: LoginGateProps) {
       } catch {
         if (active) setStatus('Không thể khôi phục phiên. Bạn vẫn có thể đăng nhập lại.');
       }
+      if (active && new URLSearchParams(window.location.search).get('logout') === 'unconfirmed') {
+        setStatus('Đã xóa cookie trên trình duyệt này. Máy chủ chưa xác nhận thu hồi phiên đăng nhập.');
+        window.history.replaceState(window.history.state, '', window.location.pathname);
+      }
       if (active) setRecovering(false);
     }
     recoverSession();
@@ -131,10 +135,19 @@ export function SessionKeepAlive() {
 
 export function SignOutButton() {
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   async function signOut() {
     setBusy(true);
-    await fetch('/api/session', { method: 'DELETE', credentials: 'same-origin', headers: { 'X-VTDB-CSRF': 'session' } }).catch(() => null);
-    window.location.replace('/');
+    setFailed(false);
+    const response = await fetch('/api/session', { method: 'DELETE', credentials: 'same-origin', headers: { 'X-VTDB-CSRF': 'session' } }).catch(() => null);
+    const result = await response?.json().catch(() => null);
+    if (response?.ok && result?.ok) return window.location.replace('/');
+    if (result?.cookiesCleared) return window.location.replace('/?logout=unconfirmed');
+    setFailed(true);
+    setBusy(false);
   }
-  return <button type="button" className="ghost" onClick={signOut} disabled={busy}>{busy ? 'Đang đăng xuất…' : 'Đăng xuất'}</button>;
+  return <>
+    <button type="button" className="ghost" onClick={signOut} disabled={busy}>{busy ? 'Đang đăng xuất…' : 'Đăng xuất'}</button>
+    {failed && <span role="alert">Chưa đăng xuất được. Vui lòng thử lại.</span>}
+  </>;
 }

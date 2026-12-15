@@ -136,7 +136,7 @@ test('Supabase service mirrors only an accepted legacy queue and never adds a pu
   const enqueueBlock = source.slice(enqueueStart, enqueueEnd);
   assert.ok(enqueueStart >= 0 && enqueueEnd > enqueueStart);
   assert.ok(enqueueBlock.indexOf('ManualReportRefreshQueueService.enqueue') < enqueueBlock.indexOf('recordSyncGenerationShadow_'));
-  assert.match(enqueueBlock, /recordSyncGenerationShadow_\(options \|\| \{\}, queued, queueName\)/);
+  assert.match(enqueueBlock, /recordSyncGenerationShadow_\(options \|\| \{\}, queued, queueName, onPublished\)/);
   const producerSource = read('SyncGenerationShadowService.gs').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
   assert.doesNotMatch(producerSource, /e\.value|dashboard_published_at|report_published_at|\.publish\s*\(/i);
 });

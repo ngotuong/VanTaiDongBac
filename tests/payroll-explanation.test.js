@@ -55,6 +55,7 @@ function recruitmentTotal(input, recruiter, total) {
 function dailySalaryFixture() {
   return {
     sheets: {
+      DM_CheDoLuong: { headerRow: 1, headers: ['Nhân sự', 'Chế độ lương', 'Hiệu lực từ', 'Hiệu lực đến'], rows: [] },
       NL_TaiXe: {
         headerRow: 1,
         headers: ['Ngày', 'Tháng', 'Biển số', 'Nhóm vận hành', 'Tài xế', 'Số chuyến', 'Ghi chú', '_SYS_DUPLICATE', '_SYS_CHECK'],
@@ -93,6 +94,131 @@ function dailySalaryFixture() {
     }
   };
 }
+
+// Synthetic contract fixture: two day types share the monthly blended rate.
+function progressiveFixture({ type = 'HỖN_HỢP', vehicleTrips = 55, kpi = 80, inherited = 12, salary = 2271818 } = {}) {
+  const input = dailySalaryFixture();
+  const sheet = (headers, rows, headerRow = 1) => ({ headers, rows, headerRow });
+  input.sheets.NL_ChamCong = sheet(['Tháng', 'Nhân sự'], []);
+  input.sheets.BC_BangLuong = sheet(['Tháng', 'Nhân sự', 'Chức vụ', 'Số chuyến', 'Lương chuyến', 'Tổng lương', 'Thực nhận'],
+    [['11/2026', 'QA tài xế', 'Tài xế', 7, salary, salary, salary]], 2);
+  input.sheets.XL_LuongNhanSu = sheet(['Tháng', 'Nhân sự', 'Chức vụ', 'Số chuyến', 'Lương chuyến', 'Tổng lương', 'Thực nhận'],
+    [['11/2026', 'QA tài xế', 'Tài xế', 7, salary, salary, salary]]);
+  input.sheets.XL_LuongTheoXe.rows = [['11/2026', 'QA tài xế', 'QA-001', 'Tràng Duệ', 7, vehicleTrips, 2, type, 350000, salary, kpi, 40, salary]];
+  input.sheets.NL_TaiXe.rows = [
+    ['20/11/2026', '11/2026', 'QA-001', 'Tràng Duệ', 'QA tài xế', 6, '', false, 'OK'],
+    ['21/11/2026', '11/2026', 'QA-001', 'Tràng Duệ', 'QA tài xế', 1, '', false, 'OK']
+  ];
+  input.sheets.SYS_AggTaiXeNgay.rows = [
+    ['20/11/2026', '11/2026', 'QA-001', 'Tràng Duệ', vehicleTrips - 1, 1],
+    ['21/11/2026', '11/2026', 'QA-001', 'Tràng Duệ', 1, 2],
+    ['10/11/2026', '11/2026', 'QA-001', 'Tràng Cát', inherited, 2],
+    // These are outside SUMIFS: transfer day, another month, vehicle or group.
+    ['16/11/2026', '11/2026', 'QA-001', 'Tràng Cát', 999, 2],
+    ['31/10/2026', '10/2026', 'QA-001', 'Tràng Cát', 999, 2],
+    ['10/11/2026', '11/2026', 'QA-002', 'Tràng Cát', 999, 2],
+    ['10/11/2026', '11/2026', 'QA-001', 'Khác', 999, 2]
+  ];
+  input.sheets.DM_PhanCongXe = sheet(['Biển số xe', 'Nhóm vận hành', 'Từ ngày', 'Kế thừa từ nhóm', 'Kiểu kế thừa'], [
+    ['QA-001', 'Tràng Duệ', '01/11/2026', 'Khác', 'Chuyến + giảm KPI'],
+    ['QA-001', 'Tràng Duệ', '16/11/2026', 'Tràng Cát', 'Chuyến + giảm KPI']
+  ]);
+  input.sheets.DM_LuongChuyen.rows = [
+    ['1_LAI', '', 0, 100, 300000, '01/11/2026', '', 'Tràng Duệ'],
+    ['1_LAI', '', 101, 999, 330000, '01/11/2026', '', 'Tràng Duệ'],
+    ['NHIEU_LAI', '', 0, 120, 300000, '01/11/2026', '', 'Tràng Duệ'],
+    ['NHIEU_LAI', '', 121, 999, 350000, '01/11/2026', '', 'Tràng Duệ'],
+    ['NHIEU_LAI', '', 0, 999, 200000, '01/05/2026', '31/10/2026', 'Tràng Duệ']
+  ];
+  return input;
+}
+
+test('November mixed salary uses both vehicle tiers, KPI and latest transfer before rounding once', () => {
+  const { service, spreadsheet } = loadDomain(progressiveFixture());
+  const bundle = plain(service.buildMonth(spreadsheet, '11/2026')[0]);
+  assert.equal(bundle.status, 'matched');
+  const line = bundle.salaryLines[0];
+  assert.equal(line.progressiveBasis.mode, 'NHIEU_LAI');
+  assert.equal(line.progressiveBasis.inheritedTrips, 12);
+  assert.equal(line.progressiveBasis.effectiveThreshold, 28);
+  assert.equal(line.progressiveBasis.lowTrips, 28);
+  assert.equal(line.progressiveBasis.highTrips, 27);
+  assert.equal(line.progressiveBasis.calculatedSalary, 2271818);
+  assert.equal(line.breakdown.totalSalary, 2271818);
+  assert.equal(line.rate, 17850000 / 55);
+  assert.ok(line.dailyEvidence.every(day => day.rate === line.rate));
+  for (const day of ['2026-11-20', '2026-11-21']) {
+    const daily = service.resolveDailyTripSalary(spreadsheet, day);
+    assert.equal(daily.available, true);
+    assert.equal(daily.unmatchedRows, 0);
+    assert.ok(Math.abs(daily.value - (day.endsWith('20') ? 6 : 1) * line.rate) < 1e-6);
+  }
+});
+
+test('November single and multi monthly lines ignore marginal source rate and termination cutoff', () => {
+  for (const [type, salary, threshold] of [['1_LAI', 2279455, 8], ['NHIEU_LAI', 2271818, 28]]) {
+    const input = progressiveFixture({ type, salary });
+    input.sheets.DM_NhanSu.rows = [['QA tài xế', '20/11/2026']];
+    const { service, spreadsheet } = loadDomain(input);
+    const bundle = service.buildMonth(spreadsheet, '11/2026')[0];
+    assert.equal(bundle.status, 'matched');
+    assert.equal(bundle.salaryLines[0].progressiveBasis.effectiveThreshold, threshold);
+    assert.notEqual(bundle.salaryLines[0].rate, 350000);
+    assert.equal(service.resolveDailyTripSalary(spreadsheet, '2026-11-20').available, true);
+  }
+});
+
+test('progressive threshold clamps at zero, low-volume vehicles stay in low tier and no-transfer means no inheritance', () => {
+  for (const [vehicleTrips, kpi, salary, lowTrips] of [[55, 200, 2450000, 0], [7, 0, 2100000, 7]]) {
+    const input = progressiveFixture({ vehicleTrips, kpi, salary });
+    input.sheets.DM_PhanCongXe.rows = [];
+    const { service, spreadsheet } = loadDomain(input);
+    const bundle = service.buildMonth(spreadsheet, '11/2026')[0];
+    assert.equal(bundle.status, 'matched');
+    assert.equal(bundle.salaryLines[0].progressiveBasis.inheritedTrips, 0);
+    assert.equal(bundle.salaryLines[0].progressiveBasis.lowTrips, lowTrips);
+  }
+});
+
+test('November evidence refuses missing or ambiguous rules, transfers, aggregates and authoritative drift', () => {
+  const cases = [
+    ['PROGRESSIVE_RULES_INVALID', input => input.sheets.DM_LuongChuyen.rows.push(input.sheets.DM_LuongChuyen.rows[2])],
+    ['PROGRESSIVE_RULES_INVALID', input => input.sheets.DM_LuongChuyen.rows.splice(3, 1)],
+    ['INHERITANCE_SOURCE_MISSING', input => delete input.sheets.DM_PhanCongXe],
+    ['INHERITANCE_AMBIGUOUS', input => input.sheets.DM_PhanCongXe.rows.push(input.sheets.DM_PhanCongXe.rows[1])],
+    ['INHERITANCE_AGGREGATE_AMBIGUOUS', input => input.sheets.SYS_AggTaiXeNgay.rows.push(input.sheets.SYS_AggTaiXeNgay.rows[2])],
+    ['DAILY_AGGREGATE_MISSING', input => input.sheets.SYS_AggTaiXeNgay.rows.shift()],
+    ['PROGRESSIVE_SALARY_MISMATCH', input => { input.sheets.XL_LuongTheoXe.rows[0][9] += 100; }]
+  ];
+  for (const [code, mutate] of cases) {
+    const input = progressiveFixture(); mutate(input);
+    const { service, spreadsheet } = loadDomain(input);
+    const bundle = service.buildMonth(spreadsheet, '11/2026')[0];
+    assert.equal(bundle.status, 'needs_review', code);
+    assert.ok(bundle.warnings.some(warning => warning.includes(code)), code);
+    assert.equal(service.resolveDailyTripSalary(spreadsheet, '2026-11-20').available, false, code);
+  }
+});
+
+test('progressive presenter discloses the exact calculation and remains compatible with legacy v6 payload', () => {
+  const ts = require('typescript');
+  const source = ts.transpileModule(read('next-shell/lib/platform/payroll-explanation.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(source, { exports, Intl, Date });
+  const { service, spreadsheet } = loadDomain(progressiveFixture());
+  const view = exports.payrollExplanationView(plain(service.buildMonth(spreadsheet, '11/2026')[0]));
+  const line = view.salaryLines[0];
+  assert.match(line.rate, /324\.545,45.*bình quân/);
+  assert.equal(line.breakdown, null);
+  assert.match(line.rateBasisHelp, /làm tròn một lần/);
+  assert.equal(line.rateBasis.find(item => item.label === 'Chuyến kế thừa').value, '12 · Tràng Cát · trước 2026-11-16');
+  assert.equal(line.rateBasis.find(item => item.label === 'Lương cá nhân sau làm tròn').value, '2.271.818 đ');
+  const old = loadDomain();
+  const oldView = exports.payrollExplanationView(plain(old.service.buildMonth(old.spreadsheet, '09/2026')[0]));
+  assert.equal(oldView.salaryLines[0].rate, '250.000 đ');
+});
 
 test('daily salary resolver combines authoritative mixed evidence and direct rates', () => {
   const { service, spreadsheet } = loadDomain(dailySalaryFixture());
@@ -564,7 +690,7 @@ test('remediation migration replaces a payroll month atomically and seals operat
 
 test('a direct monthly report refresh keeps the payroll explanation bundle on the same data version', () => {
   const sheetService = read('SheetService.gs');
-  const writer = sheetService.match(/function writeReportBundleToSupabase_\(month, bundle, dataVersion\) \{[\s\S]*?\n  \}/)?.[0] || '';
+  const writer = sheetService.match(/function writeReportBundleToSupabase_\(month, bundle, dataVersion, readToken\) \{[\s\S]*?\n  \}/)?.[0] || '';
 
   assert.match(writer, /var reportMonth = month === 'Tất cả'/);
   assert.match(writer, /SupabaseReportCacheRepository\.upsertBundle/);
@@ -592,6 +718,128 @@ function recruitmentFixture(month, total, historyRows) {
   recruitmentTotal(changed, changed.employee, total);
   return changed;
 }
+
+test('CP2 internal recruiter employment clips rewards on inclusive termination day', () => {
+  for (const [month, end, total, people] of [
+    ['11/2026', '05/11/2026', 233000, [
+      ['Full period', 1, 'R8 recruiter', '01/10/2026', '', '01/10/2026', '', 'ĐỦ'],
+      ['Late join', 1, 'R8 recruiter', '04/11/2026', '', '04/11/2026', '', 'ĐỦ']
+    ]],
+    ['10/2026', '24/10/2026', 774000, [
+      ['Full period', 1, 'R8 recruiter', '01/07/2026', '27/10/2026', '01/07/2026', '27/10/2026', 'ĐỦ']
+    ]]
+  ]) {
+    const changed = recruitmentFixture(month, total, [
+      ['R8 recruiter', 1, 'Other recruiter', '01/09/2026', end, '', '', 'KHÔNG ĐỦ'], ...people
+    ]);
+    const { service, spreadsheet } = loadDomain(changed);
+    const [bundle] = plain(service.buildMonth(spreadsheet, month));
+    assert.equal(bundle.status, 'matched');
+    assert.equal(bundle.roleEvidence.recruitmentBonusTotal, total);
+    assert.deepEqual(bundle.roleEvidence.recruitedPeople.map(row => row.eligibleDays), month === '11/2026' ? [5, 2] : [24]);
+    assert.ok(bundle.roleEvidence.recruitedPeople.every(row => row.rewardTo === (month === '11/2026' ? '2026-11-05' : '2026-10-24')));
+    assert.equal(bundle.finalPayroll.reward, total);
+  }
+});
+
+test('CP2 rehire intersects separate recruiter periods without rewarding the employment gap', () => {
+  const changed = recruitmentFixture('11/2026', 300000, [
+    ['R8 recruiter', 1, '', '01/09/2026', '05/11/2026', '', '', 'CHỜ'],
+    ['R8 recruiter', 2, '', '27/11/2026', '', '', '', 'KHÔNG ĐỦ'],
+    ['Driver', 1, 'R8 recruiter', '01/09/2026', '', '01/09/2026', '', 'ĐỦ']
+  ]);
+  const { service, spreadsheet } = loadDomain(changed);
+  const [bundle] = plain(service.buildMonth(spreadsheet, changed.month));
+  assert.equal(bundle.status, 'matched');
+  assert.equal(bundle.roleEvidence.recruitmentBonusTotal, 300000);
+  assert.deepEqual(bundle.roleEvidence.recruitedPeople.map(row => [row.rewardFrom, row.rewardTo, row.eligibleDays]), [
+    ['2026-11-01', '2026-11-05', 5], ['2026-11-27', '2026-11-30', 4]
+  ]);
+  const ts = require('typescript');
+  const compiled = ts.transpileModule(read('next-shell/lib/platform/payroll-explanation.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiled, { exports, Date, Intl });
+  const view = exports.payrollExplanationView(bundle);
+  assert.equal(view.roleEvidence.summary.find(row => row.label === 'Người tạo thưởng').value, '1 người');
+  assert.equal(view.roleEvidence.recruitedPeople.length, 2);
+  assert.match(view.roleEvidence.help, /người tuyển nội bộ|Người tuyển nội bộ/);
+});
+
+test('CP2 external recruiter and internal recruiter not yet joined retain the source formula behavior', () => {
+  for (const ownRows of [[], [['R8 recruiter', 1, '', '01/12/2026', '', '', '', 'CHỜ']]]) {
+    const changed = recruitmentFixture('11/2026', 1000000, [
+      ...ownRows, ['Driver', 1, 'R8 recruiter', '01/09/2026', '', '01/09/2026', '', 'ĐỦ']
+    ]);
+    const { service, spreadsheet } = loadDomain(changed);
+    const [bundle] = plain(service.buildMonth(spreadsheet, changed.month));
+    assert.equal(bundle.status, 'matched');
+    assert.equal(bundle.roleEvidence.recruitedPeople[0].eligibleDays, 30);
+  }
+});
+
+test('CP2 serial employment dates, month boundary joins and inactive months preserve calendar rules', () => {
+  for (const [joined, left, total, days] of [
+    [46268, 46331, 167000, 5], // 03/09/2026 through 05/11/2026.
+    ['30/11/2026', '', 33000, 1],
+    ['01/09/2026', '31/10/2026', 0, 0]
+  ]) {
+    const changed = recruitmentFixture('11/2026', total, [
+      ['R8 recruiter', 1, '', joined, left, '', '', 'CHỜ'],
+      ['Driver', 1, 'R8 recruiter', '01/09/2026', '', '01/09/2026', '', 'ĐỦ']
+    ]);
+    const { service, spreadsheet } = loadDomain(changed);
+    const [bundle] = plain(service.buildMonth(spreadsheet, changed.month));
+    assert.equal(bundle.status, 'matched');
+    assert.equal(bundle.roleEvidence.recruitmentBonusTotal, total);
+    assert.equal(bundle.roleEvidence.recruitedPeople.reduce((sum, row) => sum + row.eligibleDays, 0), days);
+  }
+});
+
+test('CP2 ambiguous, malformed or inverted recruiter employment fails closed even when aggregate is zero', () => {
+  for (const ownRows of [
+    [['R8 recruiter', 1, '', '01/11/2026', '10/11/2026'], ['R8 recruiter', 2, '', '10/11/2026', '']],
+    [['R8 recruiter', 1, '', '01/11/2026', '05/11/2026'], ['R8 recrúiter', 2, '', '27/11/2026', '']],
+    [['R8 recruiter', 1, '', '01/11/2026', 'not-a-date']],
+    [['R8 recruiter', 1, '', '31/11/2026', '']],
+    [['R8 recruiter', 1, '', '10/11/2026', '01/11/2026']]
+  ]) {
+    const changed = recruitmentFixture('11/2026', 0, [
+      ...ownRows, ['Driver', 1, 'R8 recruiter', '01/09/2026', '', '01/09/2026', '', 'ĐỦ']
+    ]);
+    const { service, spreadsheet } = loadDomain(changed);
+    const [bundle] = plain(service.buildMonth(spreadsheet, changed.month));
+    assert.equal(bundle.status, 'needs_review');
+    assert.ok(bundle.warnings.some(warning => /RECRUITER_EMPLOYMENT_/.test(warning)));
+    assert.equal(bundle.roleEvidence.recruitmentBonusTotal, 0);
+  }
+});
+
+test('CP2 daily recruitment uses the same history periods as monthly evidence', () => {
+  const changed = dailySalaryFixture();
+  changed.sheets.NL_TaiXe.rows = []; changed.sheets.XL_LuongTheoXe.rows = [];
+  changed.sheets.XL_LuongNhanSu = { headerRow: 1, headers: ['Tháng', 'Nhân sự', 'Chức vụ', 'Ngày vào', 'Ngày nghỉ'], rows: [
+    ['11/2026', 'R8 recruiter', 'Tài xế', '27/11/2026', '30/11/2026']
+  ] };
+  changed.sheets.NL_ChamCong = { headerRow: 1, headers: ['Tháng', 'Nhân sự'], rows: [] };
+  changed.sheets.DM_LichSuNhanSu = { headerRow: 1, headers: ['Nhân sự', 'Đợt', 'Người tuyển', 'Ngày vào', 'Ngày nghỉ', 'Tính thưởng từ', 'Dừng thưởng', 'Điều kiện thưởng'], rows: [
+    ['R8 recruiter', 1, '', '01/09/2026', '05/11/2026', '', '', 'CHỜ'],
+    ['R8 recruiter', 2, '', '27/11/2026', '', '', '', 'CHỜ'],
+    ['Driver', 1, 'R8 recruiter', '01/09/2026', '', '01/09/2026', '', 'ĐỦ']
+  ] };
+  let { service, spreadsheet } = loadDomain(changed);
+  for (const [day, expected] of [['2026-11-05', 1000000 / 30], ['2026-11-06', 0], ['2026-11-26', 0], ['2026-11-27', 1000000 / 30]]) {
+    const result = plain(service.resolveDailyDriverLabor(spreadsheet, day, { transportTrips: 0 }));
+    assert.equal(result.available, true);
+    assert.ok(Math.abs(result.recruitmentBonus - expected) < 0.001);
+  }
+  changed.sheets.DM_LichSuNhanSu.rows.push(['R8 recruiter', 3, '', '03/11/2026', '10/11/2026', '', '', 'CHỜ']);
+  ({ service, spreadsheet } = loadDomain(changed));
+  const result = plain(service.resolveDailyDriverLabor(spreadsheet, '2026-11-05', { transportTrips: 0 }));
+  assert.equal(result.available, false); assert.equal(result.value, 0);
+  assert.equal(result.reasonCounts.RECRUITER_EMPLOYMENT_AMBIGUOUS, 1);
+});
 
 for (const [month, last] of [['01/2026',31],['02/2026',28],['02/2024',29],['09/2026',30]]) {
   test(`R8 recruitment uses all ${last} calendar days of ${month} without a 30-day lifetime cap`, () => {
@@ -650,4 +898,175 @@ test('R8 unformatted Sheets serial months reconcile recruitment without changing
   assert.equal(service.normalizeMonth(Infinity), '');
   assert.equal(bundle.status, 'matched');
   assert.equal(bundle.roleEvidence.recruitmentBonusTotal, 1000000);
+});
+
+// Synthetic controls for the mode branches confirmed in SYS_LuongNhanSu!Z2.
+function salaryModeFixture({ month = '06/2026', employee = 'Huy', mode = 'Khoán + thưởng', kpi = 10000000, recruitment = 1767000, reward = recruitment, fixed = 25000000, from = '01/06/2026', to = '31/07/2026', role = 'Quản lý' } = {}) {
+  const changed = recruitmentFixture(month, reward, recruitment ? [['Recruited driver', 1, employee, '01/01/2024', '', '01/01/2024', '', 'ĐỦ']] : []);
+  changed.employee = employee;
+  const final = changed.sheets.BC_BangLuong.rows[0];
+  final[1] = employee; final[2] = role; final[5] = fixed; final[9] = final[13] = fixed + Number(reward || 0);
+  const personnel = changed.sheets.XL_LuongNhanSu.rows[0];
+  personnel[1] = employee; personnel[2] = role; personnel[5] = personnel[15] = fixed;
+  personnel[19] = personnel[20] = fixed + Number(reward || 0);
+  changed.sheets.DM_ThuongQuanLy.rows[0][1] = recruitment * 2;
+  recruitmentTotal(changed, employee, recruitment);
+  changed.sheets.DM_CheDoLuong.rows = [[employee, mode, fixed, from, to, '', '', '']];
+  changed.sheets.XL_ThuongQuanLy = { headerRow: 1, headers: ['Tháng', 'Biển số', 'Tổng thưởng', 'Thưởng sau kế thừa'], rows: [[month, 'QA mode vehicle', kpi - 1000000, kpi]] };
+  changed.sheets.SYS_AggThuongQLNhanSu = { headerRow: 1, headers: ['Tháng', 'Quản lý', 'Thưởng quản lý'], rows: [[month, employee, kpi]] };
+  return changed;
+}
+function buildModeFixture(input) {
+  const { service, spreadsheet } = loadDomain(input);
+  return plain(service.buildMonth(spreadsheet, input.month)[0]);
+}
+function modeView(bundle) {
+  const ts = require('typescript');
+  const compiled = ts.transpileModule(read('next-shell/lib/platform/payroll-explanation.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiled, { exports, Date, Intl });
+  return exports.payrollExplanationView(bundle);
+}
+
+test('CP3A Quang May and Huy June/July retain raw KPI but only recruitment is payable', () => {
+  for (const [month, employee, fixed, kpi, recruitment, from, to] of [
+    ['05/2026', 'Quang', 20000000, 4000000, 0, '01/05/2026', '31/05/2026'],
+    ['06/2026', 'Huy', 25000000, 10000000, 1767000, '01/06/2026', '31/07/2026'],
+    ['07/2026', 'Huy', 25000000, 4000000, 7290000, '01/06/2026', '31/07/2026']
+  ]) {
+    const input = salaryModeFixture({ month, employee, fixed, kpi, recruitment, from, to });
+    const bundle = buildModeFixture(input);
+    assert.equal(bundle.status, 'matched'); assert.deepEqual(bundle.warnings, []);
+    assert.equal(bundle.finalPayroll.fixedSalaryActual, fixed);
+    assert.equal(bundle.finalPayroll.netSalary, fixed + recruitment);
+    assert.equal(bundle.roleEvidence.managementBonusTotal, kpi);
+    assert.equal(bundle.roleEvidence.managementBonusBeforeInheritanceTotal, kpi - 1000000);
+    assert.equal(bundle.roleEvidence.inheritanceAdjustmentTotal, 1000000);
+    assert.equal(bundle.roleEvidence.payableManagementBonusTotal, 0);
+    assert.equal(bundle.roleEvidence.payableRecruitmentBonusTotal, recruitment);
+    assert.equal(bundle.roleEvidence.explainedRewardTotal, recruitment);
+    assert.equal(bundle.roleEvidence.otherReward, 0);
+  }
+});
+
+test('CP3A fixed salary excludes both rewards for managers, recruiters and ordinary employees, including explicit zero and blank source reward', () => {
+  for (const role of ['Quản lý', 'Người tuyển', 'Tài xế']) {
+    for (const reward of [0, '']) {
+      const bundle = buildModeFixture(salaryModeFixture({ role, mode: 'Lương khoán', recruitment: 1000000, reward }));
+      assert.equal(bundle.status, 'matched');
+      assert.equal(bundle.roleEvidence.recruitmentBonusTotal, 1000000);
+      assert.equal(bundle.roleEvidence.payableManagementBonusTotal, 0);
+      assert.equal(bundle.roleEvidence.payableRecruitmentBonusTotal, 0);
+      assert.equal(bundle.roleEvidence.explainedRewardTotal, 0);
+      assert.equal(bundle.roleEvidence.otherReward, 0);
+      assert.equal(bundle.finalPayroll.netSalary, 25000000);
+    }
+  }
+});
+
+test('CP3A salary mode overlaps month inclusively without prorating reward to its effective days', () => {
+  for (const [from, to] of [
+    ['31/05/2026', '01/06/2026'], ['30/06/2026', '01/07/2026'],
+    ['15/06/2026', '15/06/2026'], [46174, 46234], // 01/06–31/07 Sheets serials.
+    [new Date(2026, 5, 1), new Date(2026, 6, 31)]
+  ]) {
+    const bundle = buildModeFixture(salaryModeFixture({ from, to }));
+    assert.equal(bundle.status, 'matched');
+    assert.equal(bundle.roleEvidence.explainedRewardTotal, 1767000);
+    assert.equal(bundle.roleEvidence.salaryMode.status, 'applied');
+  }
+});
+
+test('CP3A months outside mode effectiveness retain the normal KPI plus recruitment comparison', () => {
+  for (const [from, to] of [['01/05/2026', '31/05/2026'], ['01/07/2026', '31/07/2026']]) {
+    const bundle = buildModeFixture(salaryModeFixture({ from, to, reward: 11767000 }));
+    assert.equal(bundle.status, 'matched');
+    assert.equal(bundle.roleEvidence.salaryMode, undefined);
+    assert.equal(bundle.roleEvidence.explainedRewardTotal, 11767000);
+  }
+});
+
+test('CP3A malformed, missing, inverted or unsupported mode cannot manufacture a zero payable reward', () => {
+  for (const patch of [
+    { from: '' }, { to: '' }, { from: '31/06/2026' }, { to: '2026-06-31' },
+    { from: '2026-06-01garbage' }, { from: '01/07/2026', to: '01/06/2026' },
+    { mode: '' }, { mode: 'Unknown mode' }
+  ]) {
+    const bundle = buildModeFixture(salaryModeFixture({ ...patch, reward: 0, recruitment: 0 }));
+    assert.equal(bundle.status, 'needs_review');
+    assert.ok(bundle.warnings.some(w => w.includes('SALARY_MODE_INVALID')));
+    assert.equal(bundle.roleEvidence.explainedRewardTotal, null);
+    assert.equal(bundle.roleEvidence.otherReward, null);
+    assert.equal(bundle.roleEvidence.payableManagementBonusTotal, null);
+    assert.equal(bundle.roleEvidence.payableRecruitmentBonusTotal, null);
+    const view = modeView(bundle);
+    assert.equal(view.roleEvidence.summary.find(r => r.label === 'Đã giải thích').value, 'Chưa xác định');
+    assert.equal(view.roleEvidence.summary.find(r => r.label === 'Chênh lệch').value, 'Chưa xác định');
+  }
+});
+
+test('CP3A multiple modes in a month or normalized-name collisions fail closed independently of row order', () => {
+  for (const extra of [
+    ['Huy', 'Khoán + thưởng', 25000000, '01/06/2026', '31/07/2026'],
+    ['Huy', 'Lương khoán', 25000000, '01/06/2026', '31/07/2026'],
+    ['Húy', 'Khoán + thưởng', 25000000, '01/06/2026', '31/07/2026']
+  ]) {
+    for (const reverse of [false, true]) {
+      const input = salaryModeFixture(); input.sheets.DM_CheDoLuong.rows.push(extra);
+      if (reverse) input.sheets.DM_CheDoLuong.rows.reverse();
+      const bundle = buildModeFixture(input);
+      assert.equal(bundle.status, 'needs_review');
+      assert.ok(bundle.warnings.some(w => w.includes('SALARY_MODE_AMBIGUOUS')));
+      assert.equal(bundle.roleEvidence.explainedRewardTotal, null);
+    }
+  }
+  const input = salaryModeFixture({ from: '01/06/2026', to: '15/06/2026' });
+  input.sheets.DM_CheDoLuong.rows.push(['Huy', 'Lương khoán', 25000000, '16/06/2026', '30/06/2026']);
+  assert.equal(buildModeFixture(input).roleEvidence.salaryMode.reason, 'SALARY_MODE_AMBIGUOUS');
+});
+
+test('CP3A missing mode source or invalid headers abort the build instead of silently assuming normal pay', () => {
+  for (const mutate of [
+    input => { delete input.sheets.DM_CheDoLuong; },
+    input => { input.sheets.DM_CheDoLuong.headers[1] = 'Wrong'; },
+    input => { input.sheets.DM_CheDoLuong.headers.push('Chế độ lương'); },
+    input => { input.sheets.DM_CheDoLuong.headers = []; }
+  ]) {
+    const input = salaryModeFixture(); mutate(input);
+    const { service, spreadsheet } = loadDomain(input);
+    assert.throws(() => service.buildMonth(spreadsheet, input.month), /DM_CheDoLuong/);
+  }
+});
+
+test('CP3A mode does not suppress source aggregate drift, formula errors or final salary discrepancies', () => {
+  for (const [mutate, warning] of [
+    [input => { input.sheets.SYS_AggThuongQLNhanSu.rows[0][2] -= 1000; }, 'SYS_AggThuongQLNhanSu'],
+    [input => { input.sheets.SYS_AggThuongTuyen.rows[0][2] -= 1000; }, 'SYS_AggThuongTuyen'],
+    [input => { input.sheets.XL_LuongNhanSu.rows[0][20] += 1000; }, 'netSalary'],
+    [input => { input.sheets.BC_BangLuong.rows[0][8] += 1000; input.sheets.XL_LuongNhanSu.rows[0][16] += 1000; }, 'SALARY_MODE_REWARD_MISMATCH']
+  ]) {
+    const input = salaryModeFixture(); mutate(input);
+    const bundle = buildModeFixture(input);
+    assert.equal(bundle.status, 'needs_review');
+    assert.ok(bundle.warnings.some(w => w.includes(warning)));
+  }
+  const input = salaryModeFixture(); input.sheets.DM_CheDoLuong.rows[0][1] = '#REF!';
+  const { service, spreadsheet } = loadDomain(input);
+  assert.throws(() => service.buildMonth(spreadsheet, input.month), /lỗi công thức/);
+});
+
+test('CP3A presenter separates raw and payable amounts and displays source effective dates', () => {
+  const bundle = buildModeFixture(salaryModeFixture());
+  const view = modeView(bundle);
+  const values = Object.fromEntries(view.roleEvidence.summary.map(r => [r.label, r.value]));
+  assert.equal(values['KPI tính được'], '10.000.000 đ');
+  assert.equal(values['KPI cộng vào lương'], '0 đ');
+  assert.equal(values['Thưởng tuyển tính được'], '1.767.000 đ');
+  assert.equal(values['Thưởng tuyển cộng vào lương'], '1.767.000 đ');
+  assert.equal(values['Chênh lệch'], '0 đ');
+  assert.match(view.roleEvidence.help, /01\/06\/2026 – 31\/07\/2026/);
+  assert.match(view.roleEvidence.help, /KPI tính được không cộng vào lương/);
+  assert.equal(view.roleEvidence.managerVehicles[0].projects[0].bonus, '10.000.000 đ');
 });

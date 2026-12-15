@@ -42,7 +42,12 @@ var FundTransactionRepository = (function () {
     var headers = measure('headers', function () { return sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0]; });
     var columns = getColumns(headers, options.normalizeHeader);
     var startRow = Math.max(2, Number(options.startRow || 2));
-    var count = options.pageSize ? Math.min(200, Math.max(1, Number(options.pageSize)), Math.max(0, lastRow - startRow + 1)) : lastRow - 1;
+    // The staged worker may request a larger bounded source read. Public/list
+    // callers retain the 200-row default; cache/API pagination is unchanged.
+    var maxPageSize = options.capturePageSize === 1000 ? 1000 : 200;
+    // Only the direct worker can opt in. Limit the one-shot read to 80k cells.
+    if (options.capturePageSize === 5000) maxPageSize = lastRow <= 5001 && lastCol <= 16 ? 5000 : 1000;
+    var count = options.pageSize ? Math.min(maxPageSize, Math.max(1, Number(options.pageSize)), Math.max(0, lastRow - startRow + 1)) : lastRow - 1;
     return {
       empty: false,
       headers: headers,
@@ -109,6 +114,7 @@ var FundTransactionRepository = (function () {
     var appendRow = options.reservedRow || options.getAppendRow(sheet);
     var lastRow = appendRow + rows.length - 1;
     if (sheet.getMaxRows() < lastRow) sheet.insertRowsAfter(sheet.getMaxRows(), lastRow - sheet.getMaxRows());
+    if (options.assertTarget) options.assertTarget(sheet, appendRow, rows, true, options.reservedRow);
     try {
       sheet.getRange(appendRow, 1, rows.length, 10).setValues(rows.map(function (row) { return row.slice(0, 10).map(literal_); }));
       sheet.getRange(appendRow, 12, rows.length, 1).setValues(rows.map(function (row) { return [row[11]]; }));
@@ -120,6 +126,10 @@ var FundTransactionRepository = (function () {
       });
       options.flush();
     } catch (error) {
+      // A failed request may already have committed. Never clear another writer's cells.
+      if (!options.reservedRow && options.assertTarget) {
+        throw new Error('REQUIRES_RECONCILIATION: Kiểm tra dòng ' + appendRow + ' trước khi ghi lại. ' + error.message);
+      }
       if (!options.reservedRow) rollbackRows(sheet, appendRow, rows.length, options);
       throw error;
     }

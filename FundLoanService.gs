@@ -73,7 +73,9 @@ var FundLoanService = (function () {
     var id = context.writeContext.jobId;
     journal = journal || FundWriteIntentRepository.prepare(context.sheet, id, context.writeIntent || {}, [row], {}, context.appendOptions.getAppendRow);
     context.appendOptions.reservedRow = journal.firstRow;
-    context.repository.appendRow(context.sheet, FundWriteIntentRepository.rows(journal)[0], context.appendOptions);
+    if (!FundWriteIntentRepository.verifyRows(context.sheet, journal)) {
+      context.repository.appendRow(context.sheet, FundWriteIntentRepository.rows(journal)[0], context.appendOptions);
+    }
     SpreadsheetApp.flush();
     FundWriteIntentRepository.verifyRows(context.sheet, journal);
     var result = { ok: true, rowIndex: journal.firstRow, code: journal.rows[0][0], sheetName: context.sheetName };
@@ -118,7 +120,7 @@ var FundLoanService = (function () {
         date: dateObj ? context.formatDate(dateObj, 'yyyy-MM-dd') : context.clean(row[1]), dateText: context.clean(row[1]),
         month: dateObj ? context.formatDate(dateObj, 'yyyy-MM') : '', monthLabel: dateObj ? context.formatDate(dateObj, 'MM/yyyy') : '',
         type: normalizeType(row[2], context), rawType: context.clean(row[2]), method: context.clean(row[3]), partner: context.clean(row[4]),
-        amount: context.parseNumber(row[5]), amountText: context.clean(row[5]), termMonths: context.parseNumber(row[6]),
+        amount: context.parseLoanAmount(row[5], index + 2), amountText: context.clean(row[5]), termMonths: context.parseNumber(row[6]),
         annualRate: context.parseNumber(row[7]), interestPeriodMonths: context.parseNumber(row[8]), firstInterestDate: context.clean(row[9]), content: context.clean(row[10]),
         nonFund: context.normalizeHeader(row[11]) === 'true' });
     });
@@ -170,7 +172,13 @@ var FundLoanService = (function () {
   }
 
   function getOverview(filter, context) {
-    var rows = reconcile(readRows(context), context);
+    return getOverviewFromRows(filter, readRows(context), context);
+  }
+
+  // The paged sync capture already contains the complete loan history. Keep
+  // reconciliation and period/current settlement rules identical to live reads.
+  function getOverviewFromRows(filter, sourceRows, context) {
+    var rows = reconcile(sourceRows, context);
     var months = context.buildMonths(rows);
     var monthKey = context.normalizeMonth((filter || {}).month);
     var explicitStart = context.parseDate((filter || {}).startDate, (filter || {}).startDate);
@@ -216,5 +224,6 @@ var FundLoanService = (function () {
 
   return { normalizeType: normalizeType, buildLoanRow: buildLoanRow, buildPaymentRow: buildPaymentRow, buildFilterFormula: buildFilterFormula,
     addLoan: addLoan, addPayment: addPayment, findReplay: findReplay, assertPaymentAllowed: assertPaymentAllowed,
-    readRows: readRows, reconcile: reconcile, buildSummaryMap: buildSummaryMap, historyRow: historyRow, getOverview: getOverview };
+    readRows: readRows, reconcile: reconcile, buildSummaryMap: buildSummaryMap, historyRow: historyRow,
+    getOverview: getOverview, getOverviewFromRows: getOverviewFromRows };
 })();

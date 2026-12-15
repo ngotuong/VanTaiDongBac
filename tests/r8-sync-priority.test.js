@@ -32,7 +32,8 @@ function harness() {
           { cacheKey: '__dashboard_latest__', publishedAt: new Date(now).toISOString() }
         ] };
     },
-    syncCatalog: (sheet) => publish(sheet), syncStartup: () => publish('startup'), catalogForms: [] };
+    syncCatalog: (sheet) => publish(sheet), syncCatalogOptions: (form) => publish('options:' + (form || 'all')),
+    syncStartup: () => publish('startup'), catalogForms: [] };
   return { ...sandbox, props, context, queue, worker, published, logs, advance: (ms) => { now += ms; }, now: () => now,
     tick: () => { const c = queue.claimDue(context); return c.due ? sandbox.TransportRefreshWorker.run(c.item, worker) : null; },
     finish: () => { let result; for (let i = 0; i < 80; i++) { result = queue.claimDue(context); if (!result.due) break;
@@ -340,6 +341,7 @@ function timer(primaryCost = 4000) {
     LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
     Utilities: { formatDate: () => '2026-10', getUuid: () => 'tick' }, CacheService: { getScriptCache: () => ({}) },
     ManageSyncService: { syncManageDataBundle: () => record('transport') },
+    FundOverviewSnapshotService: { load: () => ({ loans: [] }) },
     FundSyncService: { syncFundLoanOverview: () => record('fund') }, SupabaseSyncStatusRepository: { upsert() {} } });
   for (const file of ['ManualReportRefreshQueueService.gs', 'TransportRefreshWorker.gs', 'TransportSourceProbeService.gs', 'SupabaseService.gs']) vm.runInContext(read(file), s);
   const ctx = { ...properties, withLock: (fn) => fn(), nowMillis: () => now, nowISOString: () => new Date(now).toISOString(), normalizeYearMonthKey: String };
@@ -351,7 +353,7 @@ function timer(primaryCost = 4000) {
     if (!item.due) {
       now += 15001;
       const claimed = s.ManualReportRefreshQueueService.claimDue({ ...ctx, propertyKey: key });
-      s.ManualReportRefreshQueueService.saveProgress({ ...claimed.item, planVersion: module === 'transport' ? 4 : 3,
+      s.ManualReportRefreshQueueService.saveProgress({ ...claimed.item, planVersion: module === 'transport' ? 5 : 7,
         tasks: Array.from({ length: 40 }, () => task) }, { ...ctx, propertyKey: key }, 0);
     }
   }
@@ -454,4 +456,78 @@ test('an existing404 history cursor upgrades to priority catalog and affected Se
   const h=harness();h.queue.enqueue({full:true,sheets:['NL_VanChuyen'],catalogs:['DM_CheDoLuong'],months:['2026-09'],source:'poll:report-outputs'},h.context);h.advance(15001);
   const item=h.queue.claimDue(h.context).item;h.queue.saveProgress({...item,planVersion:2,background:true,months:['2026-05','2026-09','2026-10'],tasks:[['manageMonth','NL_VanChuyen','2026-08'],['catalog','DM_CheDoLuong']]},h.context,0);
   h.tick();assert.equal(h.published[0].key,'DM_CheDoLuong');assert.ok(h.published.some(r=>r.key==='report:2026-09'));h.finish();assert.ok(h.published.some(r=>r.key==='NL_VanChuyen:2026-05'));
+});
+
+test('month priority covers the three input sheets before recent_500, with durable fallback and fuel options', () => {
+  for(const sheet of ['NL_VanChuyen','NL_Dau','NL_TaiXe']){
+    const h=harness();
+    h.worker.monthFirst=true;
+    h.queue.enqueue({sheets:[sheet],months:['2026-10'],source:'sheet:'+sheet+':EDIT',refreshDashboard:true,includeAll:false,generationId:'A'},h.context);
+    h.advance(16000);
+    const r=h.tick();
+    assert.deepEqual(plain(r.stages),['publishGeneration:2026-10','manageMonth:'+sheet+':2026-10']);
+    h.finish();
+    assert.equal(h.published.filter(x=>x.key===sheet+':2026-10').length,1);
+    assert.ok(h.published.find(x=>x.key===sheet+':recent'));
+    if(sheet==='NL_Dau')assert.ok(h.published.find(x=>x.key==='options:dau'));
+  }
+});
+
+test('only same-turn exact proof avoids repeating a pair and month, keeping recent and verification tasks', () => {
+  for(const state of ['exact','newer','expired','other-month','other-sheet','mixed']){
+    const h=harness(),sheet='NL_VanChuyen';
+    h.worker.monthFirst=true;
+    h.worker.publishedTurn={confirmed:()=>state!=='expired',input:{generationId:state==='newer'?'B':'A',
+      sheet:state==='other-sheet'?'NL_Dau':sheet,month:state==='other-month'?'2026-11':'2026-10',
+      publication:{source_data_version:'321',published_at:new Date(h.now()).toISOString(),report_month:'10/2026'}}};
+    h.queue.enqueue({sheets:[sheet],months:state==='mixed'?['2026-09','2026-10']:['2026-10'],source:'sheet:'+sheet+':EDIT',refreshDashboard:true,includeAll:false,generationId:'A'},h.context);
+    h.advance(16000);h.finish();
+    const published=h.published.map(x=>x.key);
+    assert.equal(published.includes('dashboard'),state!=='exact',state);
+    assert.equal(published.includes(sheet+':2026-10'),state!=='exact',state);
+    assert.ok(published.includes(sheet+':recent'));
+    if(state==='mixed')assert.ok(published.includes('report:2026-09'));
+  }
+});
+
+test('a month write failure retries just that stage, then processes the remaining cursor', () => {
+  const h=harness();
+  h.worker.monthFirst=true;
+  const write=h.worker.syncManageMonth;
+  let failures=0;
+  h.worker.syncManageMonth=(sheet,month)=>{
+    if(!failures++)throw Error('temporary month failure');
+    return write(sheet,month);
+  };
+  h.queue.enqueue({sheets:['NL_TaiXe'],months:['2026-10'],source:'sheet:NL_TaiXe:EDIT',
+    refreshDashboard:true,includeAll:false,generationId:'A'},h.context);
+  h.advance(16000);
+  assert.equal(h.tick().ok,false);
+  assert.ok(h.queue.getPending(h.context));
+  h.advance(31000);h.finish();
+  for(const k of ['dashboard','report:2026-10','NL_TaiXe:2026-10','NL_TaiXe:recent']){
+    assert.equal(h.published.filter(x=>x.key===k).length,1,k);
+  }
+  assert.equal(h.queue.getPending(h.context),null);
+});
+
+test('a complete empty source clears a deleted month, while the other month retains its row', () => {
+  const s=vm.createContext({});
+  for(const file of ['SheetReadService.gs','ManageSyncService.gs']) vm.runInContext(read(file),s);
+  const sheet=[['Ngày','Tháng','Biển số'],['2026-10-05','10/2026','QA']];
+  const ss={getSheetByName:()=>({getLastRow:()=>sheet.length,getLastColumn:()=>3,
+    getRange:(row,col,rows,cols)=>({getValues:()=>sheet.slice(row-1,row-1+rows).map(r=>r.slice(col-1,col-1+cols))})})};
+  const cache={};
+  const ctx={year:'2026',clean:x=>x,normalizeYearMonthKey:x=>x,nowISOString:()=>new Date().toISOString(),
+    formatDate:d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-'),
+    readManageData:(name,a,b,limit)=>s.SheetReadService.readSheetDataFromSpreadsheet(ss,name,a,b,limit,{
+      forceRefresh:true,completeDateRange:true,buildCacheKey:()=>'',getDataVersion:()=>1,putCached(){}}),
+    isCurrent:()=>true,writeSyncStatus(){},upsertRows:(_,rows)=>{cache[rows[0].filter_key]=rows[0].payload.rows.length;}};
+  const sync=m=>s.ManageSyncService.syncPublishedMonth({sheet:'NL_TaiXe',month:'2026-'+m,generationId:'g',
+    publication:{status:'published',generation_id:'g',publication_id:2,source_data_version:'2',
+      published_at:new Date().toISOString(),report_month:m+'/2026'}},ctx);
+  sync('10');assert.equal(cache['month:2026-10'],1);
+  sheet[1]=['2026-11-01','11/2026','QA'];sync('10');sync('11');
+  assert.deepEqual(cache,{'month:2026-10':0,'month:2026-11':1});
+  sheet.pop();sync('11');assert.equal(cache['month:2026-11'],0);
 });

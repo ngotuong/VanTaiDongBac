@@ -154,6 +154,16 @@ function createNotificationCenterService({ repository, deliveryRepository, workb
   function dailySummary(row, fundRow, currentTime, targetDateKey) {
     const payload = row?.payload;
     if (!payload || typeof payload !== 'object') return null;
+    if (payload.available === false) {
+      return {
+        available: false,
+        date: isoDate(payload.date || row.synced_at, currentTime),
+        displayDate: String(payload.displayDate || ''),
+        qualityReason: String(payload.qualityReason || 'Số liệu tổng hợp ngày chưa đầy đủ.'),
+        offendingRow: Number.isSafeInteger(payload.offendingRow) && payload.offendingRow > 1 ? payload.offendingRow : null,
+        syncedAt: payload.syncedAt || row.synced_at || null
+      };
+    }
     const transport = {
       date: isoDate(payload.date || row.synced_at, currentTime),
       displayDate: String(payload.displayDate || ''),
@@ -172,6 +182,7 @@ function createNotificationCenterService({ repository, deliveryRepository, workb
     const fund = dailyFundTotals(fundRow, targetDateKey);
     const grossProfitAvailable = transport.fuelAvailable && transport.salaryAvailable && fund.fundAvailable;
     return {
+      available: true,
       ...transport,
       ...fund,
       grossProfitAvailable,
@@ -309,12 +320,21 @@ function createNotificationCenterService({ repository, deliveryRepository, workb
     const clock = vietnamClock(currentTime);
     const resolveWorkbook = workbookContextService.resolveAsync || workbookContextService.resolve;
     const workbook = await resolveWorkbook.call(workbookContextService, { module: 'transport' });
-    const snapshot = await repository.find(config, clock.previousDateKey, workbook.year);
+    const snapshot = await repository.find(config, clock.previousDateKey, workbook.year, currentTime);
     const fund = fundItem(snapshot.fund, currentTime);
+    const summary = dailySummary(snapshot.dailySummary, snapshot.dailyFundSummary, currentTime, clock.previousDateKey);
+    const qualityItems = summary?.available === false && summary.date === clock.previousDateKey ? [{
+      id: id('daily-summary-quality', summary.date),
+      type: 'data-quality', notificationKey: 'system-health', severity: 'warning',
+      title: 'Chưa thể tổng hợp số liệu ngày',
+      message: `Ngày ${summary.date.split('-').reverse().join('/')}: XL_VanChuyen${summary.offendingRow ? ` dòng ${summary.offendingRow}` : ''} thiếu hoặc sai số liệu Số chuyến/Khối lượng/Doanh thu. Các thông báo chuyến xe và vận hành vẫn tiếp tục cập nhật.`,
+      date: summary.date, url: '/observability/'
+    }] : [];
     let items = [
       ...safeItems(snapshot.trip).map((item) => ({ ...item, notificationKey: 'trip-reconciliation', url: '/manage/?entry=vanChuyen' })),
       ...safeItems(snapshot.operations),
       ...(fund ? [fund] : []),
+      ...qualityItems,
       ...systemItems(snapshot, currentTime)
     ].sort((left, right) => {
       if (left.date !== right.date) return left.date < right.date ? 1 : -1;
@@ -337,7 +357,7 @@ function createNotificationCenterService({ repository, deliveryRepository, workb
     const rawTripSourceLagMs = snapshot.trip?.payload?.sourceLagMs;
     const tripSourceLagMs = rawTripSourceLagMs !== null && rawTripSourceLagMs !== undefined && rawTripSourceLagMs !== ''
       && Number.isFinite(Number(rawTripSourceLagMs)) ? Number(rawTripSourceLagMs) : null;
-    return { ok: true, source: 'supabase', count: items.length, items, syncedAt, tripSyncedAt, tripSourceChangedAt, tripSourceLagMs, lookbackDays: 120, dailySummary: dailySummary(snapshot.dailySummary, snapshot.dailyFundSummary, currentTime, clock.previousDateKey) };
+    return { ok: true, source: 'supabase', count: items.length, items, syncedAt, tripSyncedAt, tripSourceChangedAt, tripSourceLagMs, lookbackDays: 120, dailySummary: summary };
   }
   async function handle(action, req, res, config, user) {
     if (!handles(action)) throw httpError(400, 'Hành động thông báo không hợp lệ.');

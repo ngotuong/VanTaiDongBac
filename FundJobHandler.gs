@@ -50,8 +50,15 @@ var FundJobHandler = (function () {
       throw new Error('Fund write job action chưa được hỗ trợ: ' + actionName);
     }
     assertResult_(result);
+    result.fundCommittedAt = new Date().toISOString();
     try {
-      result.supabaseSync = actionName === 'addFundTransactions'
+      var refresh = context.requestFundRefreshAfterWrite && context.requestFundRefreshAfterWrite(payload.year, {
+        transactions: payload.transactions, transaction: payload.transaction || payload.payment || payload.expectedTransaction,
+        loan: payload.loan, payment: payload.payment, sourceType: 'job:' + actionName,
+        transportDownstream: actionName === 'addFundTransactions' || transactionMutation,
+        fundCatalog: /FundCatalogItem|FundSettings/.test(actionName)
+      });
+      result.supabaseSync = refresh && !refresh.disabled ? refresh : actionName === 'addFundTransactions'
         ? context.syncFundTransactionsAfterWrite(payload.year, payload.transactions || [])
         : context.syncFundAfterWrite(payload.year, {
             transaction: payload.transaction || payload.payment || null,

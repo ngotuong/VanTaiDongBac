@@ -82,7 +82,7 @@ test('failure remains pending below max attempts and permanent at max attempts',
 
 test('SupabaseService delegates worker lifecycle and dispatches transport/fund handlers', () => {
   const service = read('SupabaseService.gs');
-  assert.match(service, /return WriteJobWorker\.process\(maxJobs, writeJobWorkerContext_\(\)\)/);
+  assert.match(service, /result = WriteJobWorker\.process\(maxJobs, writeJobWorkerContext_\(\)\)/);
   assert.match(service, /executeJob: executeWriteJob_/);
   assert.match(service, /releaseReservation: EntryService\.releaseWriteJobReservation/);
   assert.match(service, /function executeWriteJob_\(job\)/);

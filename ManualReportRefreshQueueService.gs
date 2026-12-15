@@ -43,16 +43,73 @@ var ManualReportRefreshQueueService = (function () {
         sources: mergeUnique_(current.sources, input.source ? [String(input.source)] : []),
         attempts: Math.max(Number(current.attempts || 0), Number(input.attempts || 0))
       };
+      if (input.loansOnly === true && input.source === 'signal:fund-event:data' &&
+          (!hasWork_(current) || current.loansOnly === true)) pending.loansOnly = true;
+      // Only a contiguous batch of confirmed Fund writes can use the extra turn.
+      if (context.committedFund === true && input.source === 'signal:fund-event:data' &&
+          (!hasWork_(current) || current.committedFund === true)) pending.committedFund = true;
       context.setProperty(propertyKey_(context), JSON.stringify(pending));
       return summarize_(pending, now);
     });
   }
 
-  function claimDue(context) {
+  function committedFundRequest_(item) {
+    return item.committedFund === true && item.full === true && item.generationId &&
+      item.sources.length === 1 && item.sources[0] === 'signal:fund-event:data' &&
+      !item.attempts && !item.tasks;
+  }
+
+  function eligibleFund_(item, lease) {
+    return committedFundRequest_(item) && !lease.id && !hasWork_(lease.item);
+  }
+
+  function paymentCanCoverStage_(item) {
+    // A verified full refresh rebuilds these yielded read-only steps. Never
+    // interrupt a capture or a partially published transaction page here.
+    return item.background === true || (Array.isArray(item.tasks) && item.tasks[0] &&
+      /^(fundOverview|fundLoans|background)$/.test(item.tasks[0][0]));
+  }
+
+  function canResumePayment_(pending, lease, context, now) {
+    var previous = lease.item;
+    // Only the verified receipt can replace a yielded, fully covered read plan.
+    // Recheck ownership and deadlines inside the same lock as claimCheckpoint_.
+    return context.verifiedPaymentGeneration === pending.generationId &&
+      /^payment_/.test(pending.generationId) && committedFundRequest_(pending) &&
+      pending.priority === true && lease.id && lease.checkpoint === true &&
+      Number(lease.expiresAt) <= now && previous && paymentCanCoverStage_(previous) &&
+      previous.full === true && !previous.attempts && Number(previous.priorityRestarts || 0) < 3 &&
+      previous.sources && previous.sources.length === 1 && previous.sources[0] === 'signal:fund-event:data' &&
+      Number(previous.generationAt) < Number(pending.generationAt);
+  }
+
+  function committedFundCandidate(context) {
+    return context.withLock(function () {
+      var item = read_(context);
+      return eligibleFund_(item, readLease_(context)) ? summarize_(item, context.nowMillis()) : null;
+    });
+  }
+
+  function claimDue(context, expectedFundGeneration) {
     return context.withLock(function () {
       var now = context.nowMillis();
       var pending = read_(context);
       var lease = readLease_(context);
+      if (context.directEditGeneration) {
+        // The edit trigger can only claim its own fresh request. Never resume
+        // a foreign lease, retry or delayed administrative job on this path.
+        if (expectedFundGeneration !== context.directEditGeneration || pending.generationId !== expectedFundGeneration ||
+            !pending.full || !pending.priority || pending.attempts || pending.tasks ||
+            pending.sources.length !== 1 || pending.sources[0] !== 'signal:fund-event:data' ||
+            (lease.id && (!lease.checkpoint || !lease.item || !interruptible_(lease.item, context, pending) ||
+              Number(lease.item.priorityRestarts || 0) >= 3 || lease.item.attempts))) {
+          return { due: false, skipped: true };
+        }
+      } else if (expectedFundGeneration !== undefined &&
+          (expectedFundGeneration !== pending.generationId ||
+            (!eligibleFund_(pending, lease) && !canResumePayment_(pending, lease, context, now)))) {
+        return { due: false, skipped: true };
+      }
       if (hasWork_(lease.item) && Number(lease.expiresAt || 0) > now) {
         return {
           due: false,
@@ -70,6 +127,7 @@ var ManualReportRefreshQueueService = (function () {
       if (Number(pending.notBefore || 0) > now) {
         return { due: false, pending: true, waitMs: Number(pending.notBefore) - now, item: pending };
       }
+      delete pending.committedFund;
       var claimed = createLease_(pending, now, context);
       context.deleteProperty(propertyKey_(context));
       return claimed;
@@ -95,10 +153,22 @@ var ManualReportRefreshQueueService = (function () {
     });
   }
 
+  function interruptible_(item, context, pending) {
+    if (context.verifiedPaymentGeneration && context.verifiedPaymentGeneration === pending.generationId &&
+        paymentCanCoverStage_(item)) return true;
+    // A yield can leave the background marker itself as the next task.
+    // A fresh full Fund plan covers these remaining read-only steps, but
+    // never interrupt retries, admin work or a non-yielded lease.
+    if (context.directEditGeneration && pending.generationId === context.directEditGeneration &&
+        item.full && !item.attempts && item.sources && item.sources.length === 1 &&
+        item.sources[0] === 'signal:fund-event:data' && Array.isArray(item.tasks) && item.tasks[0] &&
+        /^(background|fundTransactions|fundOverview|fundLoans)$/.test(item.tasks[0][0])) return true;
+    return context.allowCheckpointPriorityReplan === true || item.background === true || (Array.isArray(item.tasks) &&
+      item.tasks[0] && /^(fundCapture|fundTransactionsScan|fundTransactionsPublish)$/.test(item.tasks[0][0]));
+  }
+
   function claimCheckpoint_(pending, lease, now, context) {
-    var interruptible = context.allowCheckpointPriorityReplan === true || lease.item.background === true || (Array.isArray(lease.item.tasks) &&
-      lease.item.tasks[0] && /^(fundCapture|fundTransactionsScan|fundTransactionsPublish)$/.test(lease.item.tasks[0][0]));
-    var canPriorityReplan = lease.checkpoint && interruptible && pending.priority === true &&
+    var canPriorityReplan = lease.checkpoint && interruptible_(lease.item, context, pending) && pending.priority === true &&
       hasWork_(pending) && Number(lease.item.priorityRestarts || 0) < 3;
     if (canPriorityReplan && Number(pending.notBefore || 0) > now) {
       return { due: false, pending: true, waitMs: Number(pending.notBefore) - now, item: withLease_(lease.item, lease.id) };
@@ -106,7 +176,13 @@ var ManualReportRefreshQueueService = (function () {
     if (canPriorityReplan && Number(pending.notBefore || 0) <= now) {
       var refreshed = mergePending_(lease.item, pending, now, context, false);
       refreshed.months = mergeUnique_(lease.item.months, pending.months).sort();
+      if (lease.item.loansOnly === true && pending.loansOnly === true) refreshed.loansOnly = true;
       refreshed.priorityRestarts = Number(lease.item.priorityRestarts || 0) + 1;
+      // Rotate only the scheduling hint. Never inherit proof of publication
+      // across generations, even when the previous month was just published.
+      if ((context.directEditGeneration || context.verifiedPaymentGeneration) && lease.item.lastHistoryMonth) {
+        refreshed.lastHistoryMonth = lease.item.lastHistoryMonth;
+      }
       refreshed.planVersion = lease.item.planVersion;
       var prioritized = createLease_(refreshed, now, context);
       context.deleteProperty(propertyKey_(context));
@@ -452,6 +528,7 @@ var ManualReportRefreshQueueService = (function () {
   return {
     enqueue: enqueue,
     claimDue: claimDue,
+    committedFundCandidate: committedFundCandidate,
     claimOwnedCheckpoint: claimOwnedCheckpoint,
     claimNextDue: claimNextDue,
     requeue: requeue,

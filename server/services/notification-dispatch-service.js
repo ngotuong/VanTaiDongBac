@@ -139,6 +139,9 @@ function createNotificationDispatchService({ centerService, fundAlertService, de
   async function sendDigest(config, items, dailySummary, currentTime, currentIso, force) {
     const clock = localClock(currentTime);
     if (!force && clock.hour !== 12) return { skipped: true, reason: 'Daily digest is scheduled at 12:00 Asia/Ho_Chi_Minh for the previous day.' };
+    // Keep this date eligible for a later valid digest. Recording "sent" or
+    // "no-subscriptions" for a quality gap would suppress its recovery.
+    if (dailySummary?.available === false) return { skipped: true, reason: 'Daily summary is unavailable.' };
     const digestKey = `notification-digest:${clock.previousDateKey}`;
     const previousDeliveries = await deliveryRepository.list(config, [digestKey]);
     if (previousDeliveries.some((row) => row.last_result === 'sent' || row.last_result === 'no-subscriptions')) {

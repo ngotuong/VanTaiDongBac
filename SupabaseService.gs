@@ -237,6 +237,10 @@ var SupabaseService = (function () {
   }
 
   function syncRealtimeCache() {
+    return guardedRealtimeTick_();
+  }
+
+  function guardedRealtimeTick_(fundGeneration, postWriteDeadline, paymentBook, independent, directEdit) {
     var tickStartedAt = new Date().getTime();
     try {
       if (typeof SupabaseHttpClient !== 'undefined' && SupabaseHttpClient.getCooldown) {
@@ -267,8 +271,10 @@ var SupabaseService = (function () {
         }
         leaseToken = Utilities.getUuid();
         props.setProperty(yearPropertyKey_(REALTIME_TICK_RUNNING_CACHE_KEY), JSON.stringify({ token: leaseToken, expiresAt: new Date().getTime() + REALTIME_TICK_RUNNING_TTL_SECONDS * 1000 }));
-        fairness = Number(props.getProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP)) || 0) + 1;
-        props.setProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP), String(fairness % 4));
+        if (!fundGeneration) {
+          fairness = Number(props.getProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP)) || 0) + 1;
+          props.setProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP), String(fairness % 4));
+        }
       } finally {
         startLock.releaseLock();
       }
@@ -281,7 +287,61 @@ var SupabaseService = (function () {
 
     var tickResult;
     try {
-      var runTick = function () { return runRealtimeTick_(props, fairness, tickStartedAt); };
+      var runTick = function () {
+        if (!fundGeneration) return runRealtimeTick_(props, fairness, tickStartedAt, leaseToken);
+        // Only an installed edit trigger runs outside the web request. Keep
+        // the same 20s runway, stage limits and deadline including admission.
+        var editBudget = directEdit && directEdit.coordinated ? 50000 : 40000;
+        var deadline = Math.min(tickStartedAt + editBudget, postWriteDeadline);
+        if (deadline - Date.now() < REALTIME_STAGE_START_MIN_BUDGET_MS ||
+            readBooleanProperty_('WRITE_QUEUE_PAUSED', false) ||
+            !readBooleanProperty_('FUND_POST_WRITE_TICK_ENABLED', false) ||
+            !fundRefreshEventsEnabled_() || !readBooleanProperty_('FUND_COMMITTED_FAST_ADMISSION_ENABLED', false)) {
+          return { skipped: true };
+        }
+        if (paymentBook && (!readBooleanProperty_('FUND_PAYMENT_TICK_ENABLED', false) ||
+            !readBooleanProperty_('FUND_PAYMENT_BRIDGE_ENABLED', false) ||
+            paymentBook !== activeFundSpreadsheetId_())) return { skipped: true };
+        if (directEdit) {
+          if (paymentBook || independent || !directEditEnabled_() || directEdit.id !== fundGeneration ||
+              directEdit.book !== activeFundSpreadsheetId_()) return { skipped: true };
+          var state = fundPaymentSnapshot_();
+          if (!state || state.unavailable || state.book !== directEdit.book || state.state.pending ||
+              (state.state.year && state.state.year !== activeWorkbookYear_())) return { skipped: true };
+          var admission = FundRefreshEventService.drain(fundEventContext_(directEdit));
+          if (!admission.admitted) return { skipped: true, directReason: 'event_not_admitted' };
+        } else if (independent) {
+          if (!paymentBook || !readBooleanProperty_('FUND_INDEPENDENT_LOAN_TICK_ENABLED', false) ||
+              independent.generation !== fundGeneration ||
+              FundRefreshEventService.drain(fundEventContext_(), independent).admitted !== 1) return { skipped: true };
+        } else {
+          drainSheetChangeSignals_(props, ['fund']);
+        }
+        var remainingEvents = FundRefreshEventService.entries(fundEventContext_());
+        if (deadline - Date.now() < REALTIME_STAGE_START_MIN_BUDGET_MS ||
+            (independent ? remainingEvents.length !== 1 || remainingEvents[0].raw !== independent.raw :
+              remainingEvents.length)) return { skipped: true };
+        var queue = fundRefreshQueueContext_();
+        if (paymentBook) {
+          var snapshot = fundPaymentSnapshot_();
+          if (!snapshot || snapshot.unavailable || snapshot.book !== paymentBook || snapshot.state.pending ||
+              !Object.keys(snapshot.state.latest).some(function (slot) {
+                return 'payment_' + snapshot.state.latest[slot].id === fundGeneration;
+              })) return { skipped: true };
+          queue.stopAtFundBackground = true;
+          if (independent) queue.retainedFundEdit = independent.raw;
+          else if (coordinatedFundEnabled_(props.getProperties())) queue.verifiedPaymentGeneration = fundGeneration;
+        }
+        if (directEdit) {
+          if (!directEditEnabled_() || directEdit.book !== activeFundSpreadsheetId_()) return { skipped: true };
+          queue.directEditGeneration = fundGeneration;
+          queue.directMonthFirst = directEdit.monthFirst;
+          queue.stopAtFundBackground = true;
+        }
+        var next = ManualReportRefreshQueueService.claimDue(queue, fundGeneration);
+        if (!next.due) return { skipped: true, directReason: next.leased ? 'queue_leased' : 'queue_not_due' };
+        return runPendingFundSync_(next.item, Math.max(1, deadline - Date.now()), deadline, queue);
+      };
       var runWithTimeline = function () {
         return typeof SupabaseSyncTimelineRepository !== 'undefined' && SupabaseSyncTimelineRepository.withBatch
           ? SupabaseSyncTimelineRepository.withBatch(runTick) : runTick();
@@ -311,9 +371,11 @@ var SupabaseService = (function () {
     }
   }
 
-  function runRealtimeTick_(props, fairness, tickStartedAt) {
+  function runRealtimeTick_(props, fairness, tickStartedAt, leaseToken) {
       var nowMillis = new Date().getTime();
-      drainSheetChangeSignals_(props);
+      var turn = { token: leaseToken, deadline: tickStartedAt + 60000, book: APP_CONFIG.spreadsheetId, year: activeWorkbookYear_() };
+      var handoff = drainSheetChangeSignals_(props, null, true, turn);
+      if (turn.input) tryPublishedMonth_(turn, props);
       enqueueSafetySweepIfDue_(props, nowMillis);
       var transportQueueContext = manualReportRefreshQueueContext_();
       var fundQueueContext = fundRefreshQueueContext_();
@@ -329,6 +391,10 @@ var SupabaseService = (function () {
       // A priority generation must be claimed before any unbounded native
       // housekeeping call. Ordinary queues keep the existing fairness turn.
       var tripNotificationDirtyDue = isTripNotificationDirtyDue_(props, nowMillis);
+      if (handoff && !tripNotificationDirtyDue && !isNotificationPipelineDue_(props, nowMillis) &&
+          !(transportSnapshot && !transportSnapshot.waitMs)) {
+        return { ok: true, mode: 'tick', skipped: true, fundEditHandoff: true };
+      }
       if (tripNotificationDirtyDue || (!priorityPending && (fairness % 4 === 0 || props.getProperty(yearPropertyKey_('SUPABASE_NOTIFICATION_PIPELINE_CURSOR_V1')) || props.getProperty(yearPropertyKey_(SOURCE_POLL_CURSOR_PROP))))) {
         var background = runRealtimeHousekeeping_(props, nowMillis, tickStartedAt + 60000);
         if (background.checked && new Date().getTime() - tickStartedAt >= 60000) return background;
@@ -350,6 +416,21 @@ var SupabaseService = (function () {
         props.setProperty(yearPropertyKey_(REALTIME_QUEUE_PREFERENCE_PROP), pendingWork.nextPreferredKey);
         recordSyncTimeline_('claimed', pendingWork.key.indexOf('fund') === 0 ? 'fund' : 'transport', pendingWork.item,
           { stage: 'queue:' + pendingWork.key }, new Date().toISOString());
+      }
+      // A continuously due priority generation used to return from its native
+      // stage on every tick, so the five-minute notification pipeline never
+      // reached housekeeping. Claim the priority work first, checkpoint that
+      // exact lease without delay, then spend this reserved turn on overdue
+      // notifications. The same queue item resumes on the next minute tick.
+      if (pendingWork.due && priorityPending && (!background || !background.checked) &&
+          isNotificationPipelineDue_(props, nowMillis)) {
+        var yieldedContext = refreshQueueContextForKey_(pendingWork.key);
+        ManualReportRefreshQueueService.saveProgress(pendingWork.item, yieldedContext, 0);
+        var notificationTurn = runRealtimeHousekeeping_(props, nowMillis, tickStartedAt + 60000);
+        if (notificationTurn && notificationTurn.checked) {
+          notificationTurn.deferredPriorityWork = pendingWork.key;
+          return notificationTurn;
+        }
       }
       var pendingClaim = pendingWork.claims.transport || pendingSnapshotClaim_(transportSnapshot);
       var pendingFundClaim = pendingWork.claims.fund || pendingSnapshotClaim_(fundSnapshot);
@@ -382,15 +463,12 @@ var SupabaseService = (function () {
       var primaryBudget = Math.min(45000, 60000 - (new Date().getTime() - tickStartedAt));
       if (primaryBudget < REALTIME_STAGE_START_MIN_BUDGET_MS && pendingWork.due) {
         // The coordinator already claimed the item: yield without executing it.
-        var yieldedContext = pendingWork.key === 'fund' ? fundRefreshQueueContext_()
-          : pendingWork.key === 'fund-background' ? backgroundFundRefreshQueueContext_()
-          : pendingWork.key === 'transport-background' ? backgroundReportRefreshQueueContext_()
-          : manualReportRefreshQueueContext_();
+        var yieldedContext = refreshQueueContextForKey_(pendingWork.key);
         ManualReportRefreshQueueService.saveProgress(pendingWork.item, yieldedContext, 0);
         return { ok: true, mode: 'tick', skipped: true, reason: 'Tick yielded before refresh stage without safe runway.' };
       }
       if (pendingWork.key === 'transport') {
-        var transportResult = runPendingTransportReportSync_(pendingWork.item, primaryBudget, tickStartedAt + 60000);
+        var transportResult = runPendingTransportReportSync_(pendingWork.item, primaryBudget, tickStartedAt + 60000, null, turn);
         return finishRealtimeRefresh_(runCompanionRefresh_(transportResult, 'fund', tickStartedAt), background);
       }
       if (pendingWork.key === 'fund') {
@@ -432,6 +510,13 @@ var SupabaseService = (function () {
     return { due: false, pending: true, waitMs: Number(snapshot.waitMs || 0), item: snapshot };
   }
 
+  function refreshQueueContextForKey_(key) {
+    return key === 'fund' ? fundRefreshQueueContext_()
+      : key === 'fund-background' ? backgroundFundRefreshQueueContext_()
+      : key === 'transport-background' ? backgroundReportRefreshQueueContext_()
+      : manualReportRefreshQueueContext_();
+  }
+
   function priorityPendingWaitMs_(claims, transportSnapshot, fundSnapshot) {
     var waits = [];
     var transportClaim = claims.transport || pendingSnapshotClaim_(transportSnapshot);
@@ -455,6 +540,7 @@ var SupabaseService = (function () {
   // Give both modules progress in a minute when RPCs are short. The whole tick
   // shares a 60s between-stage budget; never start a companion after it expires.
   function runCompanionRefresh_(result, module, startedAt) {
+    if (result.fundEditHandoff) return result;
     var remaining = 60000 - (new Date().getTime() - startedAt);
     if (!result.ok || remaining < REALTIME_STAGE_START_MIN_BUDGET_MS) return result;
     var context = module === 'fund' ? fundRefreshQueueContext_() : manualReportRefreshQueueContext_();
@@ -555,6 +641,10 @@ var SupabaseService = (function () {
       freshnessService.acknowledge(dirtySnapshot, tripResult, freshnessContext);
     }
     return result;
+  }
+
+  function isNotificationPipelineDue_(props, nowMillis) {
+    return Number(props.getProperty(yearPropertyKey_(TRIP_NOTIFICATION_NEXT_AT_PROP)) || 0) <= nowMillis;
   }
 
   function tripNotificationFreshnessContext_(props) {
@@ -759,10 +849,203 @@ var SupabaseService = (function () {
       log: function (message) { console.log(message); } };
   }
 
-  function drainSheetChangeSignals_(props, selectedModules) {
+  function fundRefreshEventsEnabled_() { return readBooleanProperty_('FUND_REFRESH_EVENTS_ENABLED', false); }
+
+  function fundPaymentSnapshot_(values) {
+    var enabled = values
+      ? ['1', 'true', 'yes', 'on'].indexOf(String(values.FUND_PAYMENT_BRIDGE_ENABLED || '').trim().toLowerCase()) >= 0
+      : readBooleanProperty_('FUND_PAYMENT_BRIDGE_ENABLED', false);
+    if (!enabled) return null;
+    try {
+      var book = activeFundSpreadsheetId_();
+      return { book: book, state: FundWriteGate.paymentState(book) };
+    } catch (error) {
+      // Keep the shared scheduler available for Transport. Fund publication
+      // must still wait until the library can prove a stable revision.
+      console.log('fund_payment_bridge_unavailable');
+      return { unavailable: true };
+    }
+  }
+
+  function fundEventContext_(directEdit) {
+    var props = PropertiesService.getScriptProperties(), book, sheetNames;
+    // The direct admission guard accepts a single grid only. Cache within
+    // this drain, never across edits, retries or publication guards.
+    var singleGrid = directEdit && directEdit.monthFirst;
+    var inputSheet, lastRow, editedMonths = Object.create(null);
+    function sheetFor(event) {
+      if (event.gridId === null || event.gridId === undefined) return null;
+      if (singleGrid) {
+        if (event.gridId !== directEdit.gridId) return null;
+        if (!book) {
+          book = SpreadsheetApp.openById(activeFundSpreadsheetId_());
+          var tab = book.getSheetByName(directEdit.name);
+          if (!tab || tab.getSheetId() !== directEdit.gridId || tab.getName() !== directEdit.name) return null;
+          inputSheet = tab;
+          sheetNames = {};
+          sheetNames[String(directEdit.gridId)] = directEdit.name;
+        }
+        return inputSheet;
+      }
+      if (!book) { book = SpreadsheetApp.openById(activeFundSpreadsheetId_()); sheetNames = buildSignalSheetNameMap_(book); }
+      return book.getSheetByName(sheetNames[String(event.gridId)] || '');
+    }
+    return { directEdit: directEdit, year: activeWorkbookYear_(), payments: fundPaymentSnapshot_, uuid: function () { return Utilities.getUuid(); }, hash: sha256Hex_,
+      nowMillis: function () { return Date.now(); },
+      getProperty: function (key) { return props.getProperty(key); },
+      getProperties: function () { return props.getProperties(); },
+      setProperty: function (key, value) { props.setProperty(key, value); },
+      deleteProperty: function (key) { props.deleteProperty(key); },
+      isLoanGrid: function (event) {
+        // resolveMonths already built this map. Never open a workbook just to prioritize.
+        return !!sheetNames && sheetNames[String(event.gridId)] === 'NHAP_VAY';
+      },
+      resolveMonths: function (event) {
+        var sheet = sheetFor(event);
+        if (singleGrid) {
+          if (!sheet || event.startRow < 2) return [];
+          if (lastRow === undefined) lastRow = sheet.getLastRow();
+          if (event.startRow > lastRow) return [];
+          var size = Math.min(event.numRows, lastRow - event.startRow + 1);
+          var key = event.startRow + ':' + size;
+          if (!editedMonths[key]) editedMonths[key] = fundMonthKeysFromDates_(sheet.getRange(event.startRow, 2, size, 1).getValues());
+          return editedMonths[key];
+        }
+        if (!sheet || !/^(NHAP_THUCHI|NHAP_VAY)$/.test(sheet.getName()) || event.startRow < 2 || event.startRow > sheet.getLastRow()) return [];
+        return getFundEditedMonthKeys_(sheet.getRange(event.startRow, 1, Math.min(event.numRows || 1, sheet.getLastRow() - event.startRow + 1), 1));
+      },
+      needsCatalog: function (event) {
+        if (event.kind === 'catalog') return true;
+        if (event.gridId === null) return false;
+        var sheet = sheetFor(event); return !sheet || sheet.getName() === 'CAIDAT';
+      },
+      needsDownstream: function (event) {
+        if (event.gridId === null) return event.downstream;
+        var sheet = sheetFor(event); return !sheet || /^(NHAP_THUCHI|BC_THUCHI)$/.test(sheet.getName());
+      },
+      enqueueFund: function (options, committedOnly, verifiedPair) {
+        var queue = fundRefreshQueueContext_();
+        if (directEdit) {
+          // Recheck the grid in the configured workbook, not just the event object.
+          if (!sheetNames || sheetNames[String(directEdit.gridId)] !== directEdit.name ||
+              !directEditEnabled_()) return { deferred: true };
+          queue.debounceMs = directEdit.quietMs;
+        }
+        if (committedOnly && readBooleanProperty_('FUND_COMMITTED_FAST_ADMISSION_ENABLED', false)) {
+          // Retain event-time anchoring and the queue's max(existing, incoming) deadline.
+          queue.debounceMs = 3000;
+          queue.committedFund = readBooleanProperty_('FUND_POST_WRITE_TICK_ENABLED', false);
+          if (verifiedPair && queue.committedFund && verifiedLoanNow_()) options.delayMs = 0;
+        }
+        return enqueueRefreshWithFallback_(options, queue, 'fund');
+      },
+      enqueueDownstream: function (options) {
+        return enqueueManualReportRefresh_({ full: true, refreshDashboard: true, months: options.months,
+          delayMs: FUND_TO_TRANSPORT_DELAY_MS, verificationPasses: 1,
+          source: 'fund-sheet-downstream:event', generationId: options.generationId, eventAtMillis: options.eventAtMillis });
+      }
+    };
+  }
+
+  function yieldToDirectEdit_(pending) {
+    if (!readBooleanProperty_('FUND_DIRECT_YIELD_ENABLED', false) ||
+        !readBooleanProperty_('FUND_DIRECT_HANDOFF_ENABLED', false) || !directEditEnabled_()) return false;
+    var now = Date.now(), grid = pending[0].event.gridId;
+    if (grid == null || pending.some(function (entry) {
+      var e = entry.event;
+      return e.gridId !== grid || e.source !== 'sheet:EDIT' || e.kind !== 'data' ||
+        e.cell || !(e.startRow >= 2 && e.numRows > 0) || !(now >= e.at && now - e.at < 10000);
+    })) return false;
+    var raw = PropertiesService.getScriptProperties().getProperty(yearPropertyKey_('SUPABASE_SHEET_SIGNAL_FUND'));
+    var signal = JSON.parse(raw || '{}');
+    var recorded = signal.fundEventRecorded && pending.some(function (entry) { return entry.event.id === signal.token; });
+    if (!recorded) {
+      // SheetChangeSignalService persists the event before updating the signal.
+      // A worker between these writes must leave the event for its producer.
+      // Never claim or ACK it here. If the producer stops, the timer recovers it.
+      if (!readBooleanProperty_('FUND_DIRECT_SIGNAL_GRACE_ENABLED', false)) return false;
+      var newest = Math.max.apply(null, pending.map(function (entry) { return entry.event.at; }));
+      if (now - newest >= 1500 || (raw && !(signal.fundEventRecorded && signal.at < newest))) return false;
+    }
+    var names = buildSignalSheetNameMap_(SpreadsheetApp.openById(activeFundSpreadsheetId_()));
+    return /^(NHAP_THUCHI|NHAP_VAY)$/.test(names[String(grid)] || '');
+  }
+
+  function drainFundRefreshEvents_(allowHandoff) {
+    if (!fundRefreshEventsEnabled_()) return;
+    var context = fundEventContext_();
+    if (allowHandoff) context.yieldToDirectEdit = yieldToDirectEdit_;
+    return FundRefreshEventService.drain(context);
+  }
+
+  function requestFundRefreshAfterWrite(year, input) {
+    if (!fundRefreshEventsEnabled_()) return { disabled: true };
+    if (String(year) !== activeWorkbookYear_()) throw new Error('Fund refresh year mismatch.');
+    var options = input || {}, months = [];
+    function addDate(value) {
+      var date = parseDateValue_(value);
+      if (date) months.push(Utilities.formatDate(date, APP_CONFIG.timezone, 'yyyy-MM'));
+    }
+    [options.transaction, options.loan, options.payment].concat(options.transactions || []).forEach(function (item) {
+      if (!item) return; addDate(item.date); if (item.expectedTransaction) addDate(item.expectedTransaction.date);
+    });
+    var recorded = FundRefreshEventService.record({ source: options.sourceType || 'web:fund-write',
+      kind: options.fundCatalog ? 'catalog' : 'data', months: months,
+      downstream: options.transportDownstream === true || !!options.transaction || !!options.transactions }, fundEventContext_());
+    // Admission may be retried without ever repeating the source mutation.
+    var admission;
+    try { admission = drainFundRefreshEvents_(); }
+    catch (error) { admission = { deferred: true }; console.log('fund_event_admission_deferred'); }
+    return { ok: true, sourceCommitted: true, deferred: true, eventId: recorded.eventId,
+      recorded: true, admissionDeferred: !!(admission && admission.deferred), handler: 'syncRealtimeCache' };
+  }
+
+  function tryPublishedMonth_(turn, props) {
+    var input = turn.input;
+    var item = { generationId: input.generationId };
+    var stage = 'manageMonth:' + input.sheet + ':' + input.month;
+    try {
+      if (!turn.token || turn.deadline - Date.now() < REALTIME_STAGE_START_MIN_BUDGET_MS ||
+          !readBooleanProperty_('TRANSPORT_MONTH_FIRST_ENABLED', false)) return;
+      var ctx = manageSyncContext_();
+      ctx.isCurrent = function (ack) {
+        var lease = JSON.parse(props.getProperty(yearPropertyKey_(REALTIME_TICK_RUNNING_CACHE_KEY)) || '{}');
+        var signal = JSON.parse(props.getProperty('SUPABASE_SHEET_SIGNAL_TRANSPORT_' + turn.year) || '{}');
+        return lease.token === turn.token && Number(lease.expiresAt) > Date.now() &&
+          Date.now() < turn.deadline && signal.token === input.generationId &&
+          turn.year === activeWorkbookYear_() && turn.book === APP_CONFIG.spreadsheetId &&
+          String(ReportService.getReportDataVersion()) === String(ack.source_data_version);
+      };
+      var started = new Date().toISOString();
+      var result = ManageSyncService.syncPublishedMonth(input, ctx);
+      if (!result) return;
+      turn.confirmed = function () {
+        try { return ctx.isCurrent(input.publication); }
+        catch (ignored) { return false; }
+      };
+      recordSyncTimeline_('stage_started', 'transport', item, { stage: stage }, started);
+      recordSyncTimeline_('published', 'transport', item, { stage: stage, cacheKey: result.filterKey }, result.syncedAt);
+    } catch (error) {
+      // The signal already has durable queue coverage. Never retry the pair
+      // or acknowledge the month on a failed or ambiguous month write.
+      console.log('transport_month_deferred:' + input.sheet);
+      recordSyncTimeline_('failed', 'transport', item, { stage: stage }, new Date().toISOString());
+    }
+  }
+
+  function drainSheetChangeSignals_(props, selectedModules, allowHandoff, turn) {
+    var admission = drainFundRefreshEvents_(allowHandoff);
     var modules = Array.isArray(selectedModules) && selectedModules.length ? selectedModules : ['transport', 'fund'];
     modules.forEach(function (module) {
       if (!props.getProperty('SUPABASE_SHEET_SIGNAL_' + module.toUpperCase() + '_' + activeWorkbookYear_())) return;
+      if (module === 'fund' && fundRefreshEventsEnabled_()) {
+        var signalKey = 'SUPABASE_SHEET_SIGNAL_FUND_' + activeWorkbookYear_();
+        var durableSignal = JSON.parse(props.getProperty(signalKey));
+        if (durableSignal.fundEventRecorded) {
+          if (!props.getProperty('FUND_REFRESH_EVENT_V1_' + activeWorkbookYear_() + '_' + durableSignal.token)) props.setProperty(signalKey + '_CONSUMED', durableSignal.token);
+          return;
+        }
+      }
       var context = sheetSignalContext_(props);
       context.enqueue = function (signal) {
         var eventTypes = getSheetSignalEventTypes_(signal);
@@ -773,12 +1056,15 @@ var SupabaseService = (function () {
           var backgroundTypes = eventTypes.filter(isStructuralSheetChange_);
           var transportSpreadsheet = SpreadsheetApp.openById(APP_CONFIG.spreadsheetId);
           var transportSheetNames = buildSignalSheetNameMap_(transportSpreadsheet);
-          coalesceSignalScopes_(scopes, transportSheetNames).forEach(function (scope) {
+          var grouped = coalesceSignalScopes_(scopes, transportSheetNames);
+          grouped.forEach(function (scope) {
             var sheetName = resolveSignalScopeSheetName_(transportSheetNames, scope);
             var sheet = sheetName ? transportSpreadsheet.getSheetByName(sheetName) : null;
             var range = sheet && Number(scope.startRow || 0) > 0 && Number(scope.numRows || 0) > 0
               ? sheet.getRange(Number(scope.startRow), 1, Number(scope.numRows), 1) : null;
             transportResult = syncTransportSheetChange('EDIT', sheetName, range, {
+              onPublished: turn && grouped.length === 1 && !backgroundTypes.length && range
+                ? function (input) { turn.input = input; } : null,
               eventAtMillis: signal.at,
               generationId: signal.token,
               gridId: scope.gridId,
@@ -841,6 +1127,7 @@ var SupabaseService = (function () {
         console.log('sheet_signal_drain_deferred:' + module);
       }
     });
+    return !!(admission && admission.fundEditHandoff);
   }
 
   function getSheetSignalEventTypes_(signal) {
@@ -954,7 +1241,7 @@ var SupabaseService = (function () {
     return { ok: true, queued: true, reportMonth: normalizedMonth };
   }
 
-  function enqueueRefreshWithFallback_(options, context, queueName) {
+  function enqueueRefreshWithFallback_(options, context, queueName, onPublished) {
     try {
       var queued = ManualReportRefreshQueueService.enqueue(options || {}, context);
       writeSyncStatus_(
@@ -965,7 +1252,7 @@ var SupabaseService = (function () {
         new Date().toISOString()
       );
       recordRefreshQueueTimeline_(options || {}, queued, queueName);
-      recordSyncGenerationShadow_(options || {}, queued, queueName);
+      recordSyncGenerationShadow_(options || {}, queued, queueName, onPublished);
       return queued;
     } catch (err) {
       var message = err && err.message ? err.message : String(err);
@@ -1010,13 +1297,13 @@ var SupabaseService = (function () {
     return result;
   }
 
-  function runPendingTransportReportSync_(pending, budgetMs, deadlineMillis, queueContext) {
+  function runPendingTransportReportSync_(pending, budgetMs, deadlineMillis, queueContext, turn) {
     return withInternalReportRefreshGuard_(function () {
-      return runPendingTransportReportSyncUnguarded_(pending, budgetMs, deadlineMillis, queueContext);
+      return runPendingTransportReportSyncUnguarded_(pending, budgetMs, deadlineMillis, queueContext, turn);
     });
   }
 
-  function runPendingTransportReportSyncUnguarded_(pending, budgetMs, deadlineMillis, queueContext) {
+  function runPendingTransportReportSyncUnguarded_(pending, budgetMs, deadlineMillis, queueContext, turn) {
     var context = queueContext || manualReportRefreshQueueContext_();
     var polledTransport = (pending.sources || []).some(function (source) { return source === 'poll:transport'; });
     if (polledTransport && !Array.isArray(pending.tasks)) {
@@ -1024,7 +1311,9 @@ var SupabaseService = (function () {
     }
     var workerContext = {
       nowMillis: context.nowMillis,
-      planVersion: 4,
+      planVersion: 5,
+      monthFirst: readBooleanProperty_('TRANSPORT_MONTH_FIRST_ENABLED', false),
+      publishedTurn: turn,
       currentMonth: Utilities.formatDate(new Date(), APP_CONFIG.timezone, 'yyyy-MM'),
       maxStages: 8,
       minStageStartBudgetMs: REALTIME_STAGE_START_MIN_BUDGET_MS,
@@ -1049,7 +1338,17 @@ var SupabaseService = (function () {
       manageMonths: function (sheet) { return ManageSyncService.getManageRefreshMonthKeys(sheet, manageSyncContext_()); },
       reportMonths: function () { return getReportMonths_().map(normalizeYearMonthKey_).filter(Boolean); },
       syncManage: syncManageDataBundle,
-      syncManageMonth: syncManageMonthBundle,
+      syncManageMonth: function (sheet, month) {
+        if (!workerContext.monthFirst || !/^NL_(VanChuyen|Dau|TaiXe)$/.test(sheet)) {
+          return syncManageMonthBundle(sheet, month);
+        }
+        var version = ReportService.getReportDataVersion();
+        var result = ManageSyncService.syncManageMonthBundle(sheet, month, manageSyncContext_(), function () {
+          return version === ReportService.getReportDataVersion();
+        });
+        if (!result) throw new Error('Manage source changed during month read.');
+        return result;
+      },
       catalogForms: (pending.catalogs || []).length ? StartupCatalogSyncService.getCatalogFormTypes() : [],
       syncCatalog: syncCatalogDataBundle,
       syncCatalogOptions: syncCatalogsBundle,
@@ -1132,78 +1431,257 @@ var SupabaseService = (function () {
     var context = queueContext || fundRefreshQueueContext_();
     var year = activeWorkbookYear_();
     var props = PropertiesService.getScriptProperties();
+    var reuseCapture = readBooleanProperty_('FUND_CAPTURE_REUSE_ENABLED', false);
+    var readOptions = reuseCapture ? { loanDateFormats: Object.create(null) } : null;
+    var pageReader = reuseCapture && readBooleanProperty_('FUND_OVERVIEW_PAGE_REUSE_ENABLED', false) ? {} : null;
+    function captureStamp() {
+      if (!reuseCapture) return (fundRefreshEventsEnabled_() ? FundRefreshEventService.stamp(fundEventContext_()) + '|' : '') + (props.getProperty('SUPABASE_SHEET_SIGNAL_FUND_' + year) || '') + '|' + (props.getProperty('FUND_DATA_VERSION_V1_' + year) || (year === '2026' ? props.getProperty('FUND_DATA_VERSION_V1') : '') || '');
+      // One fresh metadata snapshot per guard, never retained across guards.
+      var values = props.getProperties();
+      var enabled = ['1', 'true', 'yes', 'on'].indexOf(String(values.FUND_REFRESH_EVENTS_ENABLED || '').trim().toLowerCase()) >= 0;
+      var eventStamp = enabled ? FundRefreshEventService.stamp({ year: year, hash: sha256Hex_,
+        payments: function () { return fundPaymentSnapshot_(values); },
+        getProperty: function (key) { return values[key] || null; }, getProperties: function () { return values; } }) + '|' : '';
+      if (pageReader) {
+        // Fence both transaction and overview captures when a workbook is rerouted.
+        var route = [year, values['FUND_SPREADSHEET_ID_' + year], values['CASHFLOW_SPREADSHEET_ID_' + year],
+          year === '2026' ? values.FUND_SPREADSHEET_ID : ''];
+        eventStamp += sha256Hex_(JSON.stringify(route)) + '|';
+      }
+      return eventStamp + (values['SUPABASE_SHEET_SIGNAL_FUND_' + year] || '') + '|' + (values['FUND_DATA_VERSION_V1_' + year] || (year === '2026' ? values.FUND_DATA_VERSION_V1 : '') || '');
+    }
     var captureContext = {
       uuid: function () { return Utilities.getUuid(); }, hash: sha256Hex_, cache: CacheService.getScriptCache(),
-      stamp: function () { var year = activeWorkbookYear_(); return (props.getProperty('SUPABASE_SHEET_SIGNAL_FUND_' + year) || '') + '|' + (props.getProperty('FUND_DATA_VERSION_V1_' + year) || (year === '2026' ? props.getProperty('FUND_DATA_VERSION_V1') : '') || ''); },
-      read: function (part, startRow, limit) { return FundService.readOverviewSourcePage(year, part, startRow, limit); }
+      stamp: captureStamp, memo: reuseCapture ? {} : null,
+      sourceVersion: fundRefreshEventsEnabled_() ? sha256Hex_ : null,
+      read: function (part, startRow, limit) { return FundService.readOverviewSourcePage(year, part, startRow, limit, pageReader); }
     };
+    var coordinated = Boolean(pageReader && captureContext.sourceVersion &&
+      readBooleanProperty_('FUND_FOREGROUND_COHERENCE_ENABLED', false) &&
+      readBooleanProperty_('FUND_TRANSACTION_FAST_PATH_ENABLED', false));
+    if (coordinated) {
+      pageReader.compactLoans = true;
+      if (readBooleanProperty_('FUND_COMPACT_OVERVIEW_CAPTURE_ENABLED', false)) {
+        var captureDeadline = Math.min(context.nowMillis() + (budgetMs || 45000), deadlineMillis || Infinity);
+        var captureStarted;
+        captureContext.canContinueCapture = function () {
+          var now = context.nowMillis();
+          return now - captureStarted < 25000 && captureDeadline - now >= REALTIME_STAGE_START_MIN_BUDGET_MS;
+        };
+      }
+      // A changed source or an evicted list can invalidate the background
+      // capture. Use the same bounded reader as the list, retaining the
+      // overview cursor and stamp checks across pages and across turns.
+      captureContext.read = function (part, startRow, limit) {
+        if (part !== 'transactions') return FundService.readOverviewSourcePage(year, part, startRow, limit, pageReader);
+        var page = FundService.readTransactionSourcePage(year, startRow, 5000, pageReader);
+        return {
+          rows: FundService.getOverviewTransactionsFromPage(page, { dateFormats: Object.create(null) }),
+          nextRow: page.nextRow || 0
+        };
+      };
+    }
+    var prioritizeLoans = Boolean(pageReader && captureContext.sourceVersion &&
+      readBooleanProperty_('FUND_SMALL_LOAN_FIRST_ENABLED', false));
     var transactionCaptureContext = {
-      uuid: captureContext.uuid, hash: sha256Hex_, cache: captureContext.cache, stamp: captureContext.stamp,
-      readPage: function (row) { return FundService.readTransactionSourcePage(year, row); },
+      transactionMemo: reuseCapture && readBooleanProperty_('FUND_TRANSACTION_FAST_PATH_ENABLED', false) ? {} : null,
+      reuseOverviewPages: Boolean(pageReader),
+      uuid: captureContext.uuid, hash: sha256Hex_, cache: captureContext.cache, stamp: captureContext.stamp, sourceVersion: captureContext.sourceVersion,
+      readPage: function (row) {
+        var direct = context.directEditGeneration && pageReader && transactionCaptureContext.transactionMemo;
+        return FundService.readTransactionSourcePage(year, row, direct || coordinated ? 5000 : 1000, pageReader);
+      },
       begin: function (month) { return FundService.beginTransactionCapture(year, { month: month, limit: month ? 1000 : 500, completeCapture: Boolean(month) }); },
       append: function (state, page, month) { return FundService.appendTransactionCapture(state, page, { month: month }); },
       finish: function (state) { return FundTransactionService.finishCapture(state); },
-      publish: function (month, payload) { return FundSyncService.syncFundTransactions(year, { month: month, limit: month ? 1000 : 500 }, fundSyncContext_(null, payload)); },
+      publish: function (month, payload) {
+        var writer = fundSyncContext_(null, payload);
+        writer.combineTransactionPages = Boolean(transactionCaptureContext.transactionMemo);
+        var published = FundSyncService.syncFundTransactions(year, { month: month, limit: month ? 1000 : 500 }, writer);
+        if (published && published.ok === true && month && pending.advanceHistoryMonth === month &&
+            payload.fundSourceVersion && captureContext.sourceVersion &&
+            payload.fundSourceVersion === captureContext.sourceVersion(captureStamp())) {
+          // Only a confirmed write buys another priority turn. The cursor
+          // still contains the full year and every other financial surface.
+          pending.advancedHistoryVersion = payload.fundSourceVersion;
+          pending.lastHistoryMonth = month;
+          pending.priorityRestarts = 0;
+        }
+        return published;
+      },
       log: function (message) { console.log(message); }
+    };
+    captureContext.readCapturedTransactions = function () {
+      var pages = FundTransactionSnapshotService.loadPages(pending, transactionCaptureContext);
+      if (!pages) return null;
+      var rows = [];
+      var mapping = reuseCapture ? { dateFormats: Object.create(null) } : null;
+      pages.forEach(function (page) { rows = rows.concat(FundService.getOverviewTransactionsFromPage(page, mapping)); });
+      return rows;
     };
     function monthTasks(months) {
       var tasks = [];
-      months.forEach(function (month) {
+      if (reuseCapture) {
+        for (var start = 0; start < months.length; start += 3) {
+          var group = months.slice(start, start + 3);
+          tasks.push(['fundOverviewBatch'].concat(group));
+          group.forEach(function (month) { tasks.push(['fundTransactions', month]); });
+          tasks.push(['fundLoansBatch'].concat(group));
+        }
+      } else months.forEach(function (month) {
         tasks.push(['fundOverview', month], ['fundTransactions', month], ['fundLoans', month]);
       });
       return tasks;
     }
-    return TransportRefreshWorker.run(pending, {
-      step: 'fundPending', planVersion: 3, nowMillis: context.nowMillis, maxStages: 8,
+    var handoff = false;
+    var outcome = TransportRefreshWorker.run(pending, {
+      // Short capture pages may use the existing bounded turn fully. The worker
+      // still enforces deadline/runway/slow-page yield and ownership per stage.
+      step: 'fundPending', planVersion: coordinated ? 10 : reuseCapture ? 9 : (fundRefreshEventsEnabled_() ? 8 : 7), nowMillis: context.nowMillis, maxStages: 30,
+      // A changed stamp invalidates completed foreground writes too. Replay
+      // under the current lease, retaining the business scope and pending edits.
+      restartForeground: function (item) {
+        return coordinated && !item.background && Array.isArray(item.tasks) &&
+          item.fundPlanSource !== captureContext.sourceVersion(captureStamp());
+      },
       minStageStartBudgetMs: REALTIME_STAGE_START_MIN_BUDGET_MS,
       turnBudgetMs: budgetMs || 45000, deadlineMillis: deadlineMillis,
       shouldYieldAfterStage: function (result) {
+        if (context.stopAtFundBackground && result.stage === 'background') return true;
         return /^(fundCapture|fundTransactionsScan):/.test(result.stage || '') && Number(result.elapsedMs || 0) >= 25000;
       },
       claimNext: function (item) {
-        drainSheetChangeSignals_(PropertiesService.getScriptProperties(), ['fund']);
+        // Keep the unpaired edit available for the normal timer. Any other
+        // event invalidates the isolated turn and must go through admission.
+        if (context.retainedFundEdit) {
+          var pendingEdits = FundRefreshEventService.entries(fundEventContext_());
+          if (pendingEdits.length !== 1 || pendingEdits[0].raw !== context.retainedFundEdit) return { due: false };
+        } else {
+          handoff = drainSheetChangeSignals_(PropertiesService.getScriptProperties(), ['fund'],
+            !item.attempts && Number(item.priorityRestarts || 0) < 3);
+          if (handoff) return { due: false };
+        }
         return claimOwnedRefreshCheckpoint_(item, context);
       },
       saveProgress: function (item, delay) { return ManualReportRefreshQueueService.saveProgress(item, context, delay); },
       acknowledge: function (item) { return ManualReportRefreshQueueService.acknowledge(item, context); },
       requeue: function (item) { return ManualReportRefreshQueueService.requeue(item, context); },
       buildTasks: function (item) {
-        var priorityMonths = (item.priorityMonths || item.months || []).map(normalizeYearMonthKey_).filter(Boolean);
+        if (coordinated) item.fundPlanSource = captureContext.sourceVersion(captureStamp());
+        if (fundRefreshEventsEnabled_()) item.full = true;
+        var financialOnly = fundRefreshEventsEnabled_() && (item.sources || []).length > 0 && (item.sources || []).every(function (source) { return source === 'signal:fund-event:data'; });
+        var priorityMonths = (item.priorityMonths || item.months || []).map(normalizeYearMonthKey_).filter(function (month) { return new RegExp('^' + year + '-(0[1-9]|1[0-2])$').test(month); });
         var currentMonth = Utilities.formatDate(new Date(), APP_CONFIG.timezone, 'yyyy-MM');
-        if (priorityMonths.indexOf(currentMonth) < 0) priorityMonths.push(currentMonth);
+        if (currentMonth.indexOf(year + '-') === 0 && priorityMonths.indexOf(currentMonth) < 0) priorityMonths.push(currentMonth);
         item.priorityMonths = priorityMonths.sort().reverse();
         // Publish the lists the browser reads before paged overview capture.
-        var tasks = [['fundTransactions', ''], ['fundLoans', '']];
-        priorityMonths.forEach(function (month) { tasks.push(['fundTransactions', month], ['fundLoans', month]); });
-        tasks.push(FundOverviewSnapshotService.start(item, captureContext), ['fundOverview', '']);
+        // Initial planning already persists the cursor before any native read.
+        // All lists share one verified scan, with normal cache-miss recovery.
+        var compact = context.directEditGeneration && item.generationId === context.directEditGeneration &&
+          financialOnly && item.full && !item.loansOnly && !item.fundTransactionsCapture &&
+          pageReader && transactionCaptureContext.transactionMemo && captureContext.sourceVersion &&
+          readBooleanProperty_('FUND_DIRECT_COMPACT_PLAN_ENABLED', false);
+        // Date-filtered readers watch the month key. For a single active
+        // month, publish it before recent_500. Each write keeps its own cursor.
+        if (coordinated && financialOnly && !item.loansOnly) compact = true;
+        var monthFirst = compact && (coordinated || context.directMonthFirst) && priorityMonths.length === 1 &&
+          priorityMonths[0] === currentMonth;
+        var firstList = monthFirst ? currentMonth : '';
+        var tasks = [compact ? FundTransactionSnapshotService.start(item, firstList, transactionCaptureContext) : ['fundTransactions', '']];
+        (monthFirst ? [''] : priorityMonths).forEach(function (month) {
+          tasks.push(compact ? ['fundTransactionsPublish', month, 0] : ['fundTransactions', month]);
+        });
+        // On the third interruption use the verified transaction capture
+        // for one outstanding historical month, after the visible months.
+        var paymentTurn = coordinated && context.verifiedPaymentGeneration &&
+          item.generationId === context.verifiedPaymentGeneration;
+        if ((paymentTurn || (context.directEditGeneration && item.generationId === context.directEditGeneration)) &&
+            financialOnly && item.full && !item.loansOnly && item.priorityRestarts === 3 &&
+            pageReader && transactionCaptureContext.transactionMemo && captureContext.sourceVersion &&
+            readBooleanProperty_('FUND_DIRECT_HISTORY_PROGRESS_ENABLED', false)) {
+          var history = [];
+          for (var m = 12; m >= 1; m--) {
+            var key = year + '-' + ('0' + m).slice(-2);
+            if (priorityMonths.indexOf(key) < 0) history.push(key);
+          }
+          if (history.length) {
+            var first = history.findIndex(function (value) { return value < (item.lastHistoryMonth || currentMonth); });
+            item.advanceHistoryMonth = history[Math.max(0, first)];
+            tasks.push(['fundTransactions', item.advanceHistoryMonth]);
+          }
+        }
+        tasks.push(FundOverviewSnapshotService.start(item, captureContext));
+        if (!coordinated) tasks.push(['fundOverview', '']);
         priorityMonths.forEach(function (month) { tasks.push(['fundOverview', month]); });
+        if (coordinated) tasks.push(['fundOverview', '']);
+        tasks.push(['fundLoans', '']);
+        priorityMonths.forEach(function (month) { tasks.push(['fundLoans', month]); });
         tasks.push(['background']);
         if (item.full === true) {
           tasks.push(['fundDiscover']);
-          tasks.push(['fundOptions']);
-          ['incomeCategories', 'expenseCategories', 'actors', 'partners', 'loanPartners'].forEach(function (group) {
+          if (!financialOnly) tasks.push(['fundOptions']);
+          (financialOnly ? [] : ['incomeCategories', 'expenseCategories', 'actors', 'partners', 'loanPartners']).forEach(function (group) {
             tasks.push(['fundCatalog', group]);
           });
         } else {
-          var months = (item.months || []).map(normalizeYearMonthKey_).filter(Boolean);
+          var months = (item.months || []).map(normalizeYearMonthKey_).filter(function (month) { return new RegExp('^' + year + '-(0[1-9]|1[0-2])$').test(month); });
           if (!months.length) throw new Error('Fund refresh has no valid month scope.');
           tasks = tasks.concat(monthTasks(months.filter(function (month) { return priorityMonths.indexOf(month) < 0; })));
         }
         return tasks;
       },
       runTask: function (task, item) {
+        // claimOwnedCheckpoint may replace the lease object during a burst.
+        // Reuse only the capture belonging to this current item.
+        pending = item;
         var result;
         var added = [];
         if (task[0] === 'background') { item.background = true; return { result: { ok: true } }; }
-        if (task[0] === 'fundCapture') return FundOverviewSnapshotService.run(task, item, captureContext);
+        if (task[0] === 'fundCapture') {
+          if (captureContext.canContinueCapture) captureStarted = context.nowMillis();
+          return FundOverviewSnapshotService.run(task, item, captureContext);
+        }
+        if (prioritizeLoans && item.loansOnly === true && task[0] === 'fundTransactions' && task[1] === '' && !item.background) {
+          // Keep the proof on the lease, never in process-wide state. Replanning
+          // creates a fresh item. The normal annual stage revalidates both hashes.
+          var loanWriter = fundSyncContext_(null, null, readOptions);
+          loanWriter.fromRows = function (rows) {
+            return FundService.getFundLoanOverviewFromSnapshot({ month: '' }, { loans: rows }, readOptions);
+          };
+          item.earlyLoans = FundSyncService.publishSmallLoanBook(year, captureContext, loanWriter);
+          if (item.earlyLoans) recordSyncTimeline_('published', 'fund', item, {
+            stage: 'fundLoans:', cacheKey: 'year'
+          }, new Date(context.nowMillis()).toISOString());
+        }
         if (/^fundTransactions(?:Scan|Publish)?$/.test(task[0])) return FundTransactionSnapshotService.run(task, item, transactionCaptureContext);
         var snapshot;
-        if (task[0] === 'fundOverview' || task[0] === 'fundDiscover') {
+        if (/^fund(?:Overview|Loans)(?:Batch)?$/.test(task[0]) || task[0] === 'fundDiscover') {
           snapshot = FundOverviewSnapshotService.load(item, captureContext);
           if (!snapshot) return { result: { ok: true }, added: [FundOverviewSnapshotService.start(item, captureContext), task] };
         }
-        if (task[0] === 'fundOverview') result = FundSyncService.syncFundOverview(year, task[1], fundSyncContext_(snapshot));
-        else if (task[0] === 'fundLoans') result = syncFundLoanOverview(year, task[1]);
+        if (task[0] === 'fundOverviewBatch' || task[0] === 'fundLoansBatch') {
+          var batchContext = fundSyncContext_(snapshot, null, readOptions);
+          batchContext.assertCurrent = function () {
+            if (!item.fundCapture || item.fundCapture.stamp !== captureContext.stamp()) {
+              // Retain this exact owned cursor, eligible immediately for recapture.
+              // A transient guard must not wait for the crash-recovery lease timeout.
+              ManualReportRefreshQueueService.saveProgress(item, context, 0);
+              var changed = new Error('Fund source changed before batch publication.'); changed.refreshDeferred = true; throw changed;
+            }
+          };
+          var batchMonths = task.slice(1);
+          result = task[0] === 'fundOverviewBatch' ? FundSyncService.syncFundOverviewBatch(year, batchMonths, batchContext)
+            : FundSyncService.syncFundLoanOverviewBatch(year, batchMonths, batchContext);
+          if (result.requiresSingles) added = batchMonths.map(function (month) {
+            return [task[0] === 'fundOverviewBatch' ? 'fundOverview' : 'fundLoans', month];
+          });
+        }
+        else if (task[0] === 'fundOverview') result = FundSyncService.syncFundOverview(year, task[1], fundSyncContext_(snapshot, null, readOptions));
+        else if (task[0] === 'fundLoans' && task[1] === '' && prioritizeLoans && item.earlyLoans &&
+            item.earlyLoans.version === snapshot.fundSourceVersion && item.earlyLoans.rowsHash === captureContext.hash(JSON.stringify(snapshot.loans))) {
+          result = { ok: true, alreadyPublished: true };
+        }
+        else if (task[0] === 'fundLoans') result = FundSyncService.syncFundLoanOverview(year, task[1], fundSyncContext_(snapshot, null, readOptions));
         else if (task[0] === 'fundOptions') result = syncFundFormOptionsBundle(year);
         else if (task[0] === 'fundCatalog') result = syncFundCatalogBundle(year, task[1]);
         else if (task[0] === 'fundDiscover') {
@@ -1213,11 +1691,20 @@ var SupabaseService = (function () {
           var seen = {};
           overview.months.forEach(function (month) {
             var key = normalizeYearMonthKey_(month && month.key);
-            if (key) seen[key] = true;
+            if (new RegExp('^' + year + '-(0[1-9]|1[0-2])$').test(key)) seen[key] = true;
           });
-          item.months = Object.keys(seen).concat(item.months || []).filter(function (month, index, all) { return all.indexOf(month) === index; }).sort().reverse();
+          // Range readers need every calendar month, including no-activity periods.
+          // Builders compute balances from the verified source; absence is not zero.
+          for (var m = 1; m <= 12; m++) seen[year + '-' + ('0' + m).slice(-2)] = true;
+          item.months = Object.keys(seen).sort().reverse();
           if (!item.months.length) throw new Error('Fund month discovery returned no months.');
           added = monthTasks(item.months.filter(function (month) { return (item.priorityMonths || []).indexOf(month) < 0; }));
+          if (item.advanceHistoryMonth && item.advancedHistoryVersion &&
+              item.advancedHistoryVersion === snapshot.fundSourceVersion) {
+            added = added.filter(function (t) {
+              return t[0] !== 'fundTransactions' || t[1] !== item.advanceHistoryMonth;
+            });
+          }
           result = { ok: true };
         } else throw new Error('Unknown Fund refresh stage: ' + task[0]);
         return { result: result, added: added };
@@ -1233,6 +1720,8 @@ var SupabaseService = (function () {
       },
       log: function (message) { console.log(message); }
     });
+    if (handoff) outcome.fundEditHandoff = true;
+    return outcome;
   }
 
   function syncTransportAfterWrite(sheetName, rows, options) {
@@ -1306,7 +1795,7 @@ var SupabaseService = (function () {
       gridIds: generationOptions.gridId === undefined ? [] : [generationOptions.gridId],
       startRow: generationOptions.startRow,
       numRows: generationOptions.numRows
-    }, manualReportRefreshQueueContext_(), 'transport');
+    }, manualReportRefreshQueueContext_(), 'transport', generationOptions.onPublished);
     return {
       ok: !queued.deferred,
       queued: !queued.deferred && queued.queued !== false,
@@ -1373,7 +1862,152 @@ var SupabaseService = (function () {
   }
 
   function handleFundSheetEdit(e) {
-    return recordSheetChangeSignal_(e, 'fund', 'handleFundSheetEdit', activeFundSpreadsheetId_());
+    var started = Date.now();
+    function measure(phase, work) {
+      return typeof FundSourceProbeService === 'undefined' ? work() : FundSourceProbeService.measure('fundEdit', phase, work);
+    }
+    var book = measure('resolveWorkbook', activeFundSpreadsheetId_);
+    var signal = measure('recordSignal', function () {
+      return recordSheetChangeSignal_(e, 'fund', 'handleFundSheetEdit', book);
+    });
+    // Producer success must never depend on the optional cache turn.
+    if (signal && signal.signaled && String(e.value).toUpperCase() === 'TRUE') {
+      try { measure('paymentTick', function () { return tryFundPaymentTick_(started, book, signal, e.range); }); }
+      catch (error) { console.log('fund_payment_tick_deferred'); }
+    } else if (signal && signal.signaled) {
+      try { if (directEditEnabled_()) measure('directEditTick', function () { return tryDirectEditTick_(started, book, signal, e); }); }
+      catch (error) { console.log('fund_direct_edit_tick_deferred'); }
+    }
+    return signal;
+  }
+
+  function directEditEnabled_() {
+    if (!readBooleanProperty_('FUND_DIRECT_EDIT_TICK_ENABLED', false)) return false;
+    // Keep the disabled path cheap. Never reuse a snapshot across guards or waits.
+    var flags = PropertiesService.getScriptProperties().getProperties();
+    return !!flags && readBooleanProperty_('FUND_DIRECT_EDIT_TICK_ENABLED', false, flags) &&
+      readBooleanProperty_('FUND_REFRESH_EVENTS_ENABLED', false, flags) &&
+      readBooleanProperty_('FUND_PAYMENT_BRIDGE_ENABLED', false, flags) &&
+      readBooleanProperty_('FUND_POST_WRITE_TICK_ENABLED', false, flags) &&
+      readBooleanProperty_('FUND_COMMITTED_FAST_ADMISSION_ENABLED', false, flags) &&
+      !readBooleanProperty_('WRITE_QUEUE_PAUSED', false, flags);
+  }
+
+  function tryDirectEditTick_(started, book, signal, e) {
+    if (!e.source || e.source.getId() !== book || !e.range || e.range.getRow() < 2) return;
+    var name = e.range.getSheet().getName();
+    if (name !== 'NHAP_THUCHI' && name !== 'NHAP_VAY') return;
+    var edit = { id: signal.generationId, name: name, book: book, gridId: e.range.getGridId(), quietMs: 3000 };
+    edit.monthFirst = name === 'NHAP_THUCHI' && readBooleanProperty_('FUND_DIRECT_MONTH_FIRST_ENABLED', false);
+    // Wait outside the scheduler lease. Only the latest trigger may wake the worker.
+    var wait = signal.signalAt + edit.quietMs - Date.now();
+    if (wait > edit.quietMs) return;
+    if (wait > 0) Utilities.sleep(wait);
+    var props = PropertiesService.getScriptProperties();
+    var year = activeWorkbookYear_();
+    var handoff = readBooleanProperty_('FUND_DIRECT_HANDOFF_ENABLED', false);
+    // Advisory reads only, before taking any lock or consuming the event.
+    // The guarded tick and claimDue still decide ownership atomically.
+    var until = Math.min(started + 12000, Date.now() + 8000);
+    for (var attempt = 0; ; attempt++) {
+      var latest = JSON.parse(props.getProperty('SUPABASE_SHEET_SIGNAL_FUND_' + year) || 'null');
+      if (!latest || !latest.fundEventRecorded || latest.token !== edit.id) {
+        console.log('fund_direct_skip:superseded');
+        return;
+      }
+      if (!handoff) break;
+      var running = JSON.parse(props.getProperty(REALTIME_TICK_RUNNING_CACHE_KEY + '_' + year) || '{}');
+      var lease = JSON.parse(props.getProperty(FUND_REFRESH_PROPERTY_KEY + '_' + year + '_LEASE') || '{}');
+      if (!(Number(running.expiresAt) > Date.now() || Number(lease.expiresAt) > Date.now())) break;
+      var remaining = until - Date.now();
+      if (attempt >= 8 || remaining <= 0 || !directEditEnabled_()) {
+        console.log('fund_direct_skip:busy_or_disabled');
+        return;
+      }
+      Utilities.sleep(Math.min(1000, remaining));
+    }
+    edit.coordinated = coordinatedFundEnabled_(props.getProperties());
+    var turn = guardedRealtimeTick_(edit.id, started + (edit.coordinated ? 55000 : 45000), null, null, edit);
+    if (turn && turn.skipped) console.log('fund_direct_skip:' + (turn.directReason || 'guard_or_budget'));
+    return turn;
+  }
+
+  function coordinatedFundEnabled_(flags) {
+    return !!flags && readBooleanProperty_('FUND_FOREGROUND_COHERENCE_ENABLED', false, flags) &&
+      readBooleanProperty_('FUND_CAPTURE_REUSE_ENABLED', false, flags) &&
+      readBooleanProperty_('FUND_OVERVIEW_PAGE_REUSE_ENABLED', false, flags) &&
+      readBooleanProperty_('FUND_TRANSACTION_FAST_PATH_ENABLED', false, flags);
+  }
+
+  function verifiedLoanNow_() {
+    return readBooleanProperty_('FUND_VERIFIED_LOAN_NOW_ENABLED', false) &&
+      readBooleanProperty_('FUND_PAYMENT_TICK_ENABLED', false) &&
+      readBooleanProperty_('FUND_PAYMENT_BRIDGE_ENABLED', false) &&
+      !readBooleanProperty_('WRITE_QUEUE_PAUSED', false);
+  }
+
+  function tryFundPaymentTick_(started, book, signal, range) {
+    if (!readBooleanProperty_('FUND_PAYMENT_TICK_ENABLED', false) ||
+        !readBooleanProperty_('FUND_PAYMENT_BRIDGE_ENABLED', false) ||
+        !readBooleanProperty_('FUND_POST_WRITE_TICK_ENABLED', false) ||
+        !readBooleanProperty_('FUND_COMMITTED_FAST_ADMISSION_ENABLED', false) ||
+        !fundRefreshEventsEnabled_() || readBooleanProperty_('WRITE_QUEUE_PAUSED', false)) return;
+    var context = fundEventContext_();
+    var key = 'FUND_REFRESH_EVENT_V1_' + context.year + '_' + signal.generationId;
+    var rawEdit = context.getProperty(key);
+    var edit = JSON.parse(rawEdit || 'null');
+    if (!edit || edit.source !== 'sheet:EDIT' || !edit.cell || edit.id !== signal.generationId ||
+        edit.year !== String(context.year) || edit.numRows !== 1) return;
+    var col = Number(edit.cell.split(':')[2]);
+    if (!(col === 22 && edit.startRow >= 19 || col === 14 && edit.startRow >= 6 ||
+        col === 6 && edit.startRow === 4)) return;
+    if (range.getSheet().getName() !== ({ 22: 'BC_THUCHI', 14: 'BC_VAY', 6: 'PHANBO_VAY' })[col]) return;
+    // A bound form may start later than the installable trigger. Wait outside
+    // all locks. An unmatched or already consumed edit stays on the timer.
+    // Allow 3s for debounce and 1s of scheduling jitter before admission.
+    // Allow one final read after the last sleep, even if the timer overshoots.
+    // A verified loan can spend the saved debounce time waiting for the
+    // receipt. Keep at least 20 seconds of worker runway in the 45s turn.
+    var immediate = col === 14 && verifiedLoanNow_();
+    var attempts = immediate ? 13 : 10;
+    var receiptDeadline = started + attempts * 1500;
+    var admissionDeadline = receiptDeadline + 4000;
+    for (var attempt = 0; attempt <= attempts && Date.now() <= admissionDeadline; attempt++) {
+      var finalRead = Date.now() >= receiptDeadline;
+      var snapshot = context.payments();
+      if (!snapshot || snapshot.unavailable || snapshot.book !== book) return;
+      var state = snapshot.state;
+      if (state.year && state.year !== context.year) return;
+      var sameCell = Object.keys(state.latest).map(function (slot) { return state.latest[slot]; })
+        .filter(function (item) { return item.cell === edit.cell; });
+      var matches = sameCell.filter(function (item) { return item.at >= edit.at; });
+      // The form has already cleared its checkbox. An expired receipt cannot
+      // authorize this edit. Leave both for the timer without 15s of polling.
+      if (!attempt && col === 14 && !state.pending && sameCell.length === 1 && !matches.length &&
+          edit.at - sameCell[0].at > 3000 && readBooleanProperty_('FUND_INDEPENDENT_LOAN_TICK_ENABLED', false) &&
+          range.getValue() === '') return;
+      // A verified loan may have finished before this trigger was scheduled.
+      // Never assign its identity to the edit or consume the edit on its behalf.
+      if (!attempt && col === 14 && !state.pending && sameCell.length === 1 && !matches.length &&
+          edit.at - sameCell[0].at <= 3000 && readBooleanProperty_('FUND_INDEPENDENT_LOAN_TICK_ENABLED', false)) {
+        var prior = sameCell[0], delay = prior.at + 3000 - Date.now();
+        if (delay > 0 && delay <= 3000) Utilities.sleep(delay);
+        if (range.getValue() === '' && context.getProperty(key) === rawEdit && Date.now() <= admissionDeadline) {
+          var generation = 'payment_' + prior.id;
+          return guardedRealtimeTick_(generation, started + 45000, book, { raw: rawEdit, generation: generation });
+        }
+      }
+      if (!state.pending && matches.length === 1) {
+        var receipt = matches[0], wait = receipt.at + 3000 - Date.now();
+        if (receipt.at > receiptDeadline || wait > 3000 || Date.now() > admissionDeadline) return;
+        if (wait > 0 && !immediate) Utilities.sleep(wait);
+        if (!context.getProperty(key) || Date.now() > admissionDeadline) return;
+        return guardedRealtimeTick_('payment_' + receipt.id, started + 45000, book);
+      }
+      if (finalRead || attempt === attempts || !context.getProperty(key)) return;
+      var remaining = receiptDeadline - Date.now();
+      if (remaining > 0) Utilities.sleep(Math.min(1500, remaining));
+    }
   }
 
   function handleFundSheetChange(e) {
@@ -1383,6 +2017,19 @@ var SupabaseService = (function () {
   function recordSheetChangeSignal_(event, moduleName, handlerName, spreadsheetId) {
     try {
       var context = sheetSignalContext_(PropertiesService.getScriptProperties());
+      if (moduleName === 'fund' && fundRefreshEventsEnabled_()) {
+        context.recordDurableEvent = function (own) {
+          var oldDate = own.column === 2 ? parseDateValue_(own.oldValue) : null;
+          var scope = own.scope || {};
+          return FundRefreshEventService.record({ id: own.id, at: own.at,
+            source: 'sheet:' + own.eventType, kind: own.eventType === 'EDIT' ? 'data' : 'catalog',
+            months: oldDate ? [Utilities.formatDate(oldDate, APP_CONFIG.timezone, 'yyyy-MM')] : [],
+            cell: own.eventType === 'EDIT' && scope.numRows === 1 && [6, 14, 22].indexOf(own.column) >= 0 &&
+              String(event.value).toUpperCase() === 'TRUE' && event.range.getNumColumns && event.range.getNumColumns() === 1
+              ? [scope.gridId, scope.startRow, own.column].join(':') : '',
+            gridId: scope.gridId, startRow: scope.startRow, numRows: scope.numRows }, fundEventContext_());
+        };
+      }
       context.recordGeneration = function (signal) {
         recordProducerGenerationShadow_(moduleName, signal);
       };
@@ -1403,7 +2050,10 @@ var SupabaseService = (function () {
     var lastRow = Math.max(startRow, Number(sheet.getLastRow ? sheet.getLastRow() : startRow));
     numRows = Math.min(numRows, lastRow - startRow + 1);
     if (numRows < 1) return [];
-    var values = sheet.getRange(startRow, 2, numRows, 1).getValues();
+    return fundMonthKeysFromDates_(sheet.getRange(startRow, 2, numRows, 1).getValues());
+  }
+
+  function fundMonthKeysFromDates_(values) {
     var seen = {};
     values.forEach(function (row) {
       var date = parseDateValue_(row && row[0]);
@@ -1506,6 +2156,7 @@ var SupabaseService = (function () {
 
   function syncFundAfterWrite(year, options) {
     var input = options || {};
+    if (fundRefreshEventsEnabled_()) return requestFundRefreshAfterWrite(year, input);
     var result = FundSyncService.syncFundAfterWrite(year, input, fundSyncContext_());
     if (input.transportDownstream === true) {
       result.reportRefresh = enqueueTransportReportsAfterFundWrite_(year, input);
@@ -1515,6 +2166,7 @@ var SupabaseService = (function () {
 
   function syncFundTransactionsAfterWrite(year, transactions) {
     var input = { transactions: transactions || [] };
+    if (fundRefreshEventsEnabled_()) return requestFundRefreshAfterWrite(year, input);
     var result = FundSyncService.syncFundTransactionsAfterWrite(year, transactions, fundSyncContext_());
     result.reportRefresh = enqueueTransportReportsAfterFundWrite_(year, input);
     return result;
@@ -1823,14 +2475,32 @@ var SupabaseService = (function () {
     return Boolean(job && clean_(job.lastError).indexOf(CANCELED_WRITE_JOB_PREFIX) === 0);
   }
 
+  function tryCommittedFundTick_(started) {
+    if (!readBooleanProperty_('FUND_POST_WRITE_TICK_ENABLED', false) ||
+        !fundRefreshEventsEnabled_() || !readBooleanProperty_('FUND_COMMITTED_FAST_ADMISSION_ENABLED', false)) return;
+    var candidate = ManualReportRefreshQueueService.committedFundCandidate(fundRefreshQueueContext_());
+    if (!candidate || candidate.waitMs > 3000 || Date.now() - started + candidate.waitMs > 15000) return;
+    // Never wait under a queue or execution lock. Claim rechecks ownership and due time.
+    if (candidate.waitMs > 0) Utilities.sleep(candidate.waitMs);
+    guardedRealtimeTick_(candidate.generationId, started + 45000);
+  }
+
   function processWriteJobs(maxJobs) {
-    try { return WriteJobWorker.process(maxJobs, writeJobWorkerContext_()); }
+    var started = Date.now();
+    var result;
+    try { result = WriteJobWorker.process(maxJobs, writeJobWorkerContext_()); }
     catch (error) {
       if (!isTransientGoogleError_(error)) throw error;
       console.log('write_worker_admission_deferred:google_platform');
       return { ok: false, deferred: true, processed: 0, phase: 'admission', category: 'google_platform',
         error: 'Writer admission unavailable; no pause guard fallback.' };
     }
+    // A failed cache turn must never turn a committed write into a retry.
+    if (result && result.ok && !result.disabled && !result.deferred) {
+      try { tryCommittedFundTick_(started); }
+      catch (error) { console.log('fund_post_write_tick_deferred'); }
+    }
+    return result;
   }
 
   function installWriteJobTrigger() {
@@ -2087,7 +2757,7 @@ var SupabaseService = (function () {
     recordSyncTimeline_('queued', moduleName, item, { stage: 'queue:' + clean_(queueName) }, new Date().toISOString());
   }
 
-  function recordSyncGenerationShadow_(options, queued, queueName) {
+  function recordSyncGenerationShadow_(options, queued, queueName, onPublished) {
     try {
       if (typeof SyncGenerationShadowService === 'undefined' || !SyncGenerationShadowService.record) return;
       var generationId = clean_(options && options.generationId || queued && queued.generationId);
@@ -2116,7 +2786,14 @@ var SupabaseService = (function () {
         sourceDataVersion: clean_(options && options.sourceDataVersion || queued && queued.reportDataVersion),
         semanticBuildStamp: clean_(typeof RUNTIME_BUILD_STAMP !== 'undefined' ? RUNTIME_BUILD_STAMP : 'unversioned-local')
       });
-      dispatchSyncGenerationShadow_(recorded);
+      var dispatched = dispatchSyncGenerationShadow_(recorded);
+      if (onPublished && dispatched && dispatched.ok && dispatched.status === 'published' &&
+          dispatched.publication && dispatched.publication.event_key === recorded.eventKey &&
+          options.sheets.length === 1 && options.months.length === 1 && !options.full &&
+          generationId === queued.generationId) {
+        onPublished({ generationId: generationId, sheet: options.sheets[0], month: options.months[0],
+          publication: dispatched.publication });
+      }
       return recorded;
     } catch (error) {
       console.log('sync_generation_shadow_failed: metadata publication deferred.');
@@ -2137,6 +2814,7 @@ var SupabaseService = (function () {
         workbookYear: activeWorkbookYear_(),
         module: moduleName,
         queueName: 'signal',
+        requestDispatch: true,
         sourceType: 'sheet-trigger:' + eventTypes.join('+'),
         sheetNames: scopes.map(function (scope) { return scope && scope.sheetName; }),
         gridIds: scopes.map(function (scope) { return scope && scope.gridId; }),
@@ -2153,11 +2831,8 @@ var SupabaseService = (function () {
         sourceDataVersion: '',
         semanticBuildStamp: clean_(typeof RUNTIME_BUILD_STAMP !== 'undefined' ? RUNTIME_BUILD_STAMP : 'unversioned-local')
       });
-      // Installable Sheet triggers must return after persisting their durable
-      // signal. Running the foreground shadow worker here can hold the trigger
-      // for more than a minute, which delays visibility of the signal and the
-      // notification freshness wake-up. The minute reconciler owns dispatch
-      // for this shadow row; web-app writes keep their direct foreground path.
+      // Enqueue + dispatch intent commit together. The trigger performs only
+      // bounded metadata I/O; the independent reconciler claims/builds later.
       return recorded;
     } catch (error) {
       console.log('sync_generation_producer_shadow_failed');
@@ -2253,6 +2928,7 @@ var SupabaseService = (function () {
       getReportDataVersion: function () { return ReportService.getReportDataVersion(); },
       getReportCacheVersion: function () { return ReportService.getReportCacheVersion(); },
       upsertReportBundle: function (options) { return SupabaseReportCacheRepository.upsertBundle(options); },
+      beginPublicationRead: function (dataVersion) { return SupabaseReportCacheRepository.beginRead(APP_CONFIG.spreadsheetId, dataVersion); },
       buildReportBundleRow: function (options) { return SupabaseReportCacheRepository.buildBundleRow(options); },
       syncPayrollExplanations: syncPayrollExplanationMonth,
       getDashboard: function (month, forceRefresh, options) {
@@ -2381,17 +3057,20 @@ var SupabaseService = (function () {
     };
   }
 
-  function fundSyncContext_(snapshot, transactionPayload) {
+  function fundSyncContext_(snapshot, transactionPayload, readOptions) {
     return {
       clean: clean_,
       nowISOString: function () { return new Date().toISOString(); },
       encodeSearch: function (value) { return Utilities.base64EncodeWebSafe(value).replace(/=+$/, ''); },
       getFundOverview: function (year, filter) {
-        if (snapshot) return FundService.getFundOverviewFromSnapshot(filter, snapshot);
+        if (snapshot) { var overview = FundService.getFundOverviewFromSnapshot(filter, snapshot); if (snapshot.fundSourceVersion) overview.fundSourceVersion = snapshot.fundSourceVersion; if (snapshot.fundCapturedAt) overview.fundCapturedAt = snapshot.fundCapturedAt; return overview; }
         filter.forceRefresh = true; return FundService.getFundOverview(year, filter);
       },
       getFundTransactions: function (year, filter) { if (transactionPayload) return transactionPayload; filter.forceRefresh = true; return FundService.getFundTransactions(year, filter); },
-      getFundLoanOverview: function (year, filter) { filter.forceRefresh = true; return FundService.getFundLoanOverview(year, filter); },
+      getFundLoanOverview: function (year, filter) {
+        if (snapshot) { var loans = FundService.getFundLoanOverviewFromSnapshot(filter, snapshot, readOptions); if (snapshot.fundSourceVersion) loans.fundSourceVersion = snapshot.fundSourceVersion; if (snapshot.fundCapturedAt) loans.fundCapturedAt = snapshot.fundCapturedAt; return loans; }
+        filter.forceRefresh = true; return FundService.getFundLoanOverview(year, filter);
+      },
       getFundFormOptions: function (year, forceRefresh) { return FundService.getFundFormOptions(year, forceRefresh); },
       getFundCatalog: function (year, group, forceRefresh) { return FundService.getFundCatalog(year, group, forceRefresh); },
       parseDateValue: parseDateValue_,
@@ -2484,6 +3163,7 @@ var SupabaseService = (function () {
       saveFundCatalogItem: FundService.saveFundCatalogItem,
       deleteFundCatalogItem: FundService.deleteFundCatalogItem,
       updateFundSettings: FundService.updateFundSettings,
+      requestFundRefreshAfterWrite: requestFundRefreshAfterWrite,
       syncFundTransactionsAfterWrite: syncFundTransactionsAfterWrite,
       syncFundAfterWrite: syncFundAfterWrite
     };
@@ -2690,9 +3370,9 @@ var SupabaseService = (function () {
     return normalizeCleanValue_(value);
   }
 
-  function readBooleanProperty_(propertyName, fallbackValue) {
+  function readBooleanProperty_(propertyName, fallbackValue, snapshot) {
     // Absence uses the configured default; a failed read must fail closed.
-    var value = PropertiesService.getScriptProperties().getProperty(propertyName);
+    var value = snapshot ? snapshot[propertyName] : PropertiesService.getScriptProperties().getProperty(propertyName);
     if (value === null || value === undefined || value === '') return Boolean(fallbackValue);
     return ['1', 'true', 'yes', 'on'].indexOf(String(value).trim().toLowerCase()) !== -1;
   }
@@ -2701,6 +3381,7 @@ var SupabaseService = (function () {
     registerSheetTriggerBindings: registerSheetTriggerBindings,
     installSupabaseSyncTriggers: installSupabaseSyncTriggers,
     syncDashboard: syncDashboard,
+    requestFundRefreshAfterWrite: requestFundRefreshAfterWrite,
     syncFundAfterWrite: syncFundAfterWrite,
     syncFundTransactionsAfterWrite: syncFundTransactionsAfterWrite,
     syncFundLoanOverview: syncFundLoanOverview,

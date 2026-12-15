@@ -9,7 +9,7 @@ import { showToast } from '../../lib/platform/toast';
 type NotificationItem = {
   id: string;
   occurrenceId?: string;
-  type: 'reconciliation' | 'reconciliation-resolved' | 'reconciliation-resolved-group' | 'hot-bonus' | 'attendance' | 'driver-assignment' | 'fund-low-balance' | 'sync-stale' | 'sync-failure' | 'write-failure';
+  type: 'reconciliation' | 'reconciliation-resolved' | 'reconciliation-resolved-group' | 'hot-bonus' | 'attendance' | 'driver-assignment' | 'fund-low-balance' | 'sync-stale' | 'sync-failure' | 'write-failure' | 'data-quality';
   notificationKey?: 'trip-reconciliation' | 'fund-low-balance' | 'operations-integrity' | 'system-health';
   severity: 'error' | 'warning' | 'success' | 'info';
   title: string;

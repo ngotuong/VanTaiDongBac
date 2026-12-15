@@ -22,7 +22,7 @@ test('cashflow uses one shared period filter for overview, transactions, and loa
   const css = read('next-shell/app/platform.css');
   assert.match(css, /Quỹ applies date ranges immediately[\s\S]*cashflow-quick-period-select\.platform-content-select\[data-adaptive-filter="selected"\][\s\S]*width: 142px !important;[\s\S]*@media \(max-width: 768px\)[\s\S]*width: 122px !important;/);
   assert.doesNotMatch(ui, /Áp dụng cho Tổng quan, Danh sách thu chi và Khoản vay/);
-  assert.match(ui, /cashflow-filter-row-top/);
+  assert.match(ui, /cashflow-filter-stack cashflow-filter-grid/);
   assert.match(ui, /cashflow-filter-row-bottom/);
   assert.match(ui, /value === 'recent'[\s\S]*`\$\{year\}-01-01`/);
   assert.match(ui, /year === currentYear \? 'thisMonth' : 'recent'/);
@@ -40,8 +40,8 @@ test('shared range is forwarded through Next and Apps Script public API to every
   assert.match(server, /getFundLoanOverview'.*startDate,endDate/);
   assert.match(server, /Boolean\(startDate\)!==Boolean\(endDate\)/);
   assert.match(server, /Khoảng ngày Thu chi phải thuộc năm \$\{year\}/);
-  assert.match(server, /const month=isCurrentYear\?`\$\{currentYear\}-\$\{datePart\('month'\)\}`:''/);
-  assert.match(server, /monthly\?\{month\}:\{\}/);
+  assert.match(server, /cashflowInitialRange\(year\)/);
+  assert.match(server, /cashflowPeriodParams\(range.start,range.end\)/);
   for (const action of ['getFundTransactions', 'getFundOverview', 'getFundLoanOverview']) {
     const block = api.slice(api.indexOf(`action === '${action}'`), api.indexOf("    }", api.indexOf(`action === '${action}'`)) + 5);
     assert.match(block, /startDate: safeParams\.startDate/);

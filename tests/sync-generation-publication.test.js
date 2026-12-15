@@ -47,6 +47,7 @@ function publicationContext(overrides = {}) {
   const context = {
     openWorkbook: () => ({ spreadsheet: workbook(), spreadsheetId: 'copy-canary-sheet-id' }),
     getReportDataVersion: () => 'source-v1', getReportCacheVersion: () => 'v13',
+    beginPublicationRead: () => '00000000-0000-0000-0000-000000000001',
     getDashboard: () => dashboard, getReportBundle: () => report,
     isPublishEnabled: (spreadsheetId) => spreadsheetId === 'copy-canary-sheet-id',
     buildReportBundleRow(options) {
@@ -89,6 +90,24 @@ test('D5 worker passes the configured Production audience to the atomic RPC', ()
   assert.equal(result.action, 'published');
   assert.equal(result.shadowResult, 'published_production');
   assert.equal(harness.calls.published[0].audience, 'production');
+});
+
+test('ordered publication treats superseded as terminal without reporting a published pair', () => {
+  const sandbox = load('SyncGenerationForegroundWorker.gs');
+  const harness = publicationContext({ publishPair: () => ({ status: 'superseded', publication_id: null }) });
+  const result = sandbox.SyncGenerationForegroundWorker.run(generation(), harness.context);
+  assert.equal(result.action, 'superseded');
+  assert.equal(result.shadowResult, undefined);
+});
+
+test('foreground rollback disabling publication during build is rechecked before the RPC', () => {
+  const sandbox = load('SyncGenerationForegroundWorker.gs');
+  let enabled = true;
+  const harness = publicationContext({ isPublishEnabled: () => enabled, getReportBundle() { enabled = false; return {}; } });
+  const result = sandbox.SyncGenerationForegroundWorker.run(generation(), harness.context);
+  assert.equal(result.action, 'retry');
+  assert.equal(result.errorClass, 'publication_disabled');
+  assert.equal(harness.calls.published.length, 0);
 });
 
 test('D5 worker fails closed when the publication audience is invalid', () => {

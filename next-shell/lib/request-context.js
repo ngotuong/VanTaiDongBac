@@ -12,7 +12,7 @@ import { correlationIdFromHeaders } from './server-observability.js';
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
 
-const loadAuthenticatedRequest = cache(async () => {
+async function authenticateRequest() {
   const cookieStore = await cookies();
   const headerStore = await headers();
   const config = runtimeConfig();
@@ -20,10 +20,11 @@ const loadAuthenticatedRequest = cache(async () => {
   const auth = createAuthService({ appUserRepository: repository, httpError });
   const user = await auth.getAuthenticatedUser({ headers: { cookie: cookieStore.toString() } }, config);
   return { user, headerStore, selectedYear: selectedWorkbookYearFromCookie(cookieStore.toString()), correlationId: correlationIdFromHeaders(headerStore) };
-});
+}
+const loadAuthenticatedRequest = cache(authenticateRequest);
 
 export async function loadPlatformContext(input = {}) {
-  const { user, headerStore, selectedYear, correlationId } = await loadAuthenticatedRequest();
+  const { user, headerStore, selectedYear, correlationId } = await (input.fresh ? authenticateRequest() : loadAuthenticatedRequest());
   const config = runtimeConfig();
   const workbookService = createWorkbookContextService({
     httpError,

@@ -67,7 +67,27 @@ var ManageSyncService = (function () {
     return { ok: true, table: TABLE_MANAGE_DATA_BUNDLES, sheetName: safeSheetName, filterKey: DEFAULT_MANAGE_FILTER_KEY, syncedAt: syncedAt };
   }
 
-  function syncManageMonthBundle(sheetName, monthKey, context) {
+  // Optional fast path. Only the serialized minute worker can supply a live
+  // ownership check. Losing the race leaves the ordinary queue intact.
+  function syncPublishedMonth(input, context) {
+    var ack = input.publication;
+    var month = String(input.month || '');
+    if (!ack || ack.status !== 'published' || !Number(ack.publication_id) ||
+        !input.generationId || ack.generation_id !== input.generationId ||
+        !ack.source_data_version || !ack.published_at ||
+        !/^NL_(VanChuyen|Dau|TaiXe)$/.test(input.sheet) ||
+        !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month) || month.slice(0, 4) !== context.year ||
+        month.slice(5) + '/' + context.year !== ack.report_month ||
+        !context.isCurrent(ack)) return null;
+    var result = syncManageMonthBundle(input.sheet, month, context, function (payload) {
+      return payload.completeDateRange === true && !payload.isLimited &&
+        Array.isArray(payload.rows) && Array.isArray(payload.headers) && payload.headers.length > 0 &&
+        context.isCurrent(ack);
+    });
+    return result && result.ok ? result : null;
+  }
+
+  function syncManageMonthBundle(sheetName, monthKey, context, canPublish) {
     var safeSheetName = context.clean(sheetName);
     var safeMonthKey = context.normalizeYearMonthKey(monthKey);
     if (!safeSheetName) throw new Error('Thiếu tên sheet vận hành cần sync.');
@@ -76,6 +96,7 @@ var ManageSyncService = (function () {
     var filterKey = buildManageMonthFilterKey(safeMonthKey, context);
     var payload = context.readManageData(safeSheetName, period.startDate, period.endDate, 500);
     if (!payload || payload.ok === false) throw new Error('Invalid manage month source payload: ' + safeSheetName);
+    if (canPublish && !canPublish(payload)) return null;
     var syncedAt = context.nowISOString();
     context.upsertRows(TABLE_MANAGE_DATA_BUNDLES, [{
       sheet_name: scopedSheetName_(safeSheetName, context),
@@ -241,6 +262,7 @@ var ManageSyncService = (function () {
   return {
     syncManageDataBundle: syncManageDataBundle,
     syncManageMonthBundle: syncManageMonthBundle,
+    syncPublishedMonth: syncPublishedMonth,
     syncAllManageDataBundles: syncAllManageDataBundles,
     syncTransportSheetChange: syncTransportSheetChange,
     syncUnknownTransportSheetChange: syncUnknownTransportSheetChange,

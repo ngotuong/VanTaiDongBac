@@ -48,7 +48,7 @@ test('actual paged Fund readers retain row indexes, dates, non-fund flags and fi
   const h = harness(); const snapshot = {};
   for (const part of ['transactions', 'loans', 'settings']) {
     let row = 2; const all = [];
-    do { const page = h.service.readOverviewSourcePage('2026', part, row, 9999); if (part === 'settings') snapshot.settings = page.rows; else all.push(...page.rows); row = page.nextRow; } while (row);
+    do { const page = h.service.readOverviewSourcePage('2026', part, row, 200); if (part === 'settings') snapshot.settings = page.rows; else all.push(...page.rows); row = page.nextRow; } while (row);
     if (part !== 'settings') snapshot[part] = all;
   }
   assert.ok(h.requests.every((r) => r.height <= 200));
@@ -58,6 +58,14 @@ test('actual paged Fund readers retain row indexes, dates, non-fund flags and fi
   const result = h.service.getFundOverviewFromSnapshot({ month: '2026-09' }, snapshot);
   assert.deepEqual(JSON.parse(JSON.stringify(result.metrics.map((m) => m.value))), [1000, 280, 55, 225, 1225, 1225]);
   assert.deepEqual(JSON.parse(JSON.stringify(result)), JSON.parse(JSON.stringify(h.service.getFundOverview('2026', { month: '2026-09', forceRefresh: true }))));
+});
+
+test('one Fund overview page reads up to 1000 rows, so a ~2800-row sheet needs 3 stages instead of 14', () => {
+  const h = harness(); const page = h.service.readOverviewSourcePage('2026', 'transactions', 2, 9999);
+  assert.equal(page.nextRow, 0, 'the 473-row fixture fits in one bounded page');
+  assert.equal(page.rows.at(-1).rowIndex, 474);
+  assert.ok(h.requests.every((r) => r.height <= 1000));
+  assert.ok(h.requests.some((r) => r.name === 'NHAP_THUCHI' && r.height === 473));
 });
 
 test('a forced Fund source read bypasses the previous cached overview instead of republishing it as fresh', () => {

@@ -42,7 +42,9 @@ var FundTransactionRepository = (function () {
     var headers = measure('headers', function () { return sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0]; });
     var columns = getColumns(headers, options.normalizeHeader);
     var startRow = Math.max(2, Number(options.startRow || 2));
-    var count = options.pageSize ? Math.min(200, Math.max(1, Number(options.pageSize)), Math.max(0, lastRow - startRow + 1)) : lastRow - 1;
+    // 1000 rows is ~1-2 s of Sheets reads; 200-row pages turned one Fund
+    // refresh into ~30 stages spread over several one-minute ticks.
+    var count = options.pageSize ? Math.min(1000, Math.max(1, Number(options.pageSize)), Math.max(0, lastRow - startRow + 1)) : lastRow - 1;
     return {
       empty: false,
       headers: headers,

@@ -1177,7 +1177,7 @@ var SupabaseService = (function () {
       return tasks;
     }
     return TransportRefreshWorker.run(pending, {
-      step: 'fundPending', planVersion: 7, nowMillis: context.nowMillis, maxStages: 8,
+      step: 'fundPending', planVersion: 8, nowMillis: context.nowMillis, maxStages: 20,
       minStageStartBudgetMs: REALTIME_STAGE_START_MIN_BUDGET_MS,
       turnBudgetMs: budgetMs || 45000, deadlineMillis: deadlineMillis,
       shouldYieldAfterStage: function (result) {
@@ -1195,11 +1195,14 @@ var SupabaseService = (function () {
         var currentMonth = Utilities.formatDate(new Date(), APP_CONFIG.timezone, 'yyyy-MM');
         if (currentMonth.indexOf(year + '-') === 0 && priorityMonths.indexOf(currentMonth) < 0) priorityMonths.push(currentMonth);
         item.priorityMonths = priorityMonths.sort().reverse();
-        // Publish the lists the browser reads before paged overview capture.
-        var tasks = [['fundTransactions', ''], ['fundLoans', '']];
-        priorityMonths.forEach(function (month) { tasks.push(['fundTransactions', month], ['fundLoans', month]); });
-        tasks.push(FundOverviewSnapshotService.start(item, captureContext), ['fundOverview', '']);
+        // Overview (balances) first: it is the screen users wait on, and a list
+        // newer than its overview showed a wrong closing balance for minutes.
+        // Then the month lists the default Fund screen reads, then recent_500.
+        var tasks = [FundOverviewSnapshotService.start(item, captureContext)];
         priorityMonths.forEach(function (month) { tasks.push(['fundOverview', month]); });
+        tasks.push(['fundOverview', '']);
+        priorityMonths.forEach(function (month) { tasks.push(['fundTransactions', month], ['fundLoans', month]); });
+        tasks.push(['fundTransactions', ''], ['fundLoans', '']);
         tasks.push(['background']);
         if (item.full === true) {
           tasks.push(['fundDiscover']);

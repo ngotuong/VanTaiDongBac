@@ -32,7 +32,7 @@ function harness({ full = true, months = [], failDiscovery = false } = {}) {
     CacheService: { getScriptCache: () => ({ getAll: (keys) => Object.fromEntries(keys.filter((key) => scratch.has(key)).map((key) => [key, scratch.get(key)])), putAll: (values) => Object.entries(values).forEach(([k, v]) => scratch.set(k, v)) }) },
     SupabaseSyncStatusRepository: { upsert() {} }, FundSyncService: fundSync,
     FundTransactionService: { finishCapture: () => ({ ok: true }) },
-    FundService: { readTransactionSourcePage: () => { now += slow ? 61000 : 16000; return { headers: [], columns: {}, displayValues: [], rawDateValues: [], lastRow: 1, nextRow: 0 }; }, beginTransactionCapture: () => ({}), appendTransactionCapture() {}, readOverviewSourcePage: (_year, part) => { now += 16000; return { rows: part === 'settings' ? {} : [], nextRow: 0 }; }, getFundOverviewFromSnapshot: () => { if (failDiscovery) throw Error('source unavailable'); return { ok: true, months: [{ key: '2026-10' }, { key: '2026-09' }] }; } }
+    FundService: { readTransactionSourcePage: () => { now += slow ? 61000 : 16000; return { headers: [], columns: {}, displayValues: [], rawDateValues: [], lastRow: 1, nextRow: 0 }; }, beginTransactionCapture: () => ({}), appendTransactionCapture() {}, readOverviewSourcePage: (_year, part) => { now += slow ? 61000 : 16000; return { rows: part === 'settings' ? {} : [], nextRow: 0 }; }, getFundOverviewFromSnapshot: () => { if (failDiscovery) throw Error('source unavailable'); return { ok: true, months: [{ key: '2026-10' }, { key: '2026-09' }] }; } }
   });
   for (const file of ['SheetChangeSignalService.gs', 'TransportSourceProbeService.gs', 'FundOverviewSnapshotService.gs', 'FundTransactionSnapshotService.gs', 'ManualReportRefreshQueueService.gs', 'TransportRefreshWorker.gs', 'SupabaseService.gs']) vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox);
   const queue = sandbox.ManualReportRefreshQueueService;
@@ -43,15 +43,19 @@ function harness({ full = true, months = [], failDiscovery = false } = {}) {
     tick: () => { props.set('SUPABASE_REALTIME_FAIRNESS_2026', '0'); return sandbox.SupabaseService.syncRealtimeCache(); } };
 }
 
-test('actual Fund timer splits full year into cache stages and ACKs only after months and all catalogs', () => {
+test('actual Fund timer publishes the overview before lists, splits full year into cache stages and ACKs only after months and all catalogs', () => {
   const h = harness(); const first = h.tick();
   assert.equal(first.step, 'fundPending');
-  assert.ok(h.calls.some(([name, month]) => name === 'transactions' && month === ''));
-  assert.equal(h.calls.some(([name]) => name === 'overview'), false, 'lists publish before overview capture');
+  assert.equal(first.stages[0].split(':')[0], 'fundCapture', 'overview source capture runs first');
+  assert.equal(h.calls.some(([name]) => name === 'overview'), false, 'no overview before its capture completes');
   assert.equal(first.acknowledgement.acknowledged, false);
   let result = first;
   for (let i = 0; i < 30 && !result.acknowledgement.acknowledged; i++) result = h.tick();
   assert.equal(result.acknowledgement.acknowledged, true);
+  const firstOverview = h.calls.findIndex(([n]) => n === 'overview');
+  const firstList = h.calls.findIndex(([n]) => n === 'transactions' || n === 'loans');
+  assert.ok(firstOverview >= 0 && firstOverview < firstList, 'current-month and all-year overview publish before any list');
+  assert.deepEqual(h.calls.slice(0, 2), [['overview', '2026-10'], ['overview', '']]);
   assert.equal(h.props.has('SUPABASE_PENDING_FUND_SYNC_2026_LEASE'), false);
   for (const month of ['2026-09', '2026-10']) for (const name of ['overview', 'transactions', 'loans']) {
     assert.equal(h.calls.filter(([n, m]) => n === name && m === month).length, 1);
@@ -62,10 +66,12 @@ test('actual Fund timer splits full year into cache stages and ACKs only after m
 test('slow Fund stage yields within one task; failed cursor resumes without losing a newer queued edit', () => {
   const h = harness({ full: false, months: ['2026-10'] }); h.slow(true);
   const slow = h.tick();
-  assert.equal(slow.stages.at(-1).split(':')[0], 'fundTransactionsScan');
-  assert.equal(slow.stages.length, 2, 'setup is free; a single slow native page ends the tick');
+  assert.equal(slow.stages.at(-1).split(':')[0], 'fundCapture');
+  assert.equal(slow.stages.length, 1, 'a single slow native page ends the tick');
   h.slow(false);
-  h.failure('loans:'); const failed = h.tick(); assert.equal(failed.ok, false);
+  h.failure('loans:'); let failed; for (let i = 0; i < 10; i++) { failed = h.tick(); if (!failed.ok) break; }
+  assert.equal(failed.ok, false); assert.equal(failed.stage, 'fundLoans:');
+  assert.ok(h.calls.some(([n, m]) => n === 'overview' && m === ''), 'overview was already published before the failing list stage');
   h.queue.enqueue({ months: ['2026-09'], includeAll: false }, h.context);
   h.failure(''); h.advance(30001);
   let result; for (let i = 0; i < 20; i++) { result = h.tick(); if (result.acknowledgement.acknowledged) break; }
@@ -109,20 +115,19 @@ test('Fund staged lease converts to the legacy full scope only after drain and d
   assert.equal(legacy.full, true); assert.equal(legacy.tasks, undefined);
 });
 
-test('a newer Fund edit republishes its lists before resuming a yielded source capture', () => {
+test('a newer Fund edit restarts the overview-first plan and never publishes an overview from an unfinished capture', () => {
   const h = harness(); let lease;
   for (let i = 0; i < 10; i++) {
     h.tick(); lease = JSON.parse(h.props.get('SUPABASE_PENDING_FUND_SYNC_2026_LEASE'));
     if (lease.item.tasks[0][0] === 'fundCapture') break;
   }
   assert.equal(lease.checkpoint, true); assert.equal(lease.item.tasks[0][0], 'fundCapture');
-  const before = h.calls.filter(([n, m]) => n === 'transactions' && m === '').length;
   h.queue.enqueue({ full: true, source: 'signal:fund:EDIT' }, h.context); h.advance(15001);
   const result = h.tick(); assert.equal(result.ok, true);
-  assert.equal(h.calls.filter(([n, m]) => n === 'transactions' && m === '').length, before + 1);
   const updated = JSON.parse(h.props.get('SUPABASE_PENDING_FUND_SYNC_2026_LEASE'));
   assert.notEqual(updated.id, lease.id); assert.equal(updated.item.priorityRestarts, 1);
-  assert.equal(h.calls.filter(([n]) => n === 'overview').length, 0, 'uncompleted capture cannot publish an overview');
+  assert.equal(updated.item.tasks[0][0], 'fundCapture', 'the newer edit is captured before any publication');
+  assert.equal(h.calls.length, 0, 'uncompleted capture cannot publish an overview or a list');
 });
 
 

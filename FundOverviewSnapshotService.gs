@@ -31,7 +31,7 @@ var FundOverviewSnapshotService = (function () {
       return { result: { ok: true }, added: [start(item, context)] };
     }
     var part = task[1];
-    var page = context.read(part, Number(task[2] || 2), 200);
+    var page = context.read(part, Number(task[2] || 2), 1000);
     store_(capture, part, page.rows, context);
     var next = page.nextRow ? ['fundCapture', part, page.nextRow]
       : part === 'transactions' ? ['fundCapture', 'loans', 2]

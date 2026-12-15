@@ -170,7 +170,7 @@ function captureHarness() {
 
 test('Fund capture reads bounded pages, survives durable cursor serialization and restores dates without money changes', () => {
   const h = captureHarness(); h.capture(); const snapshot = h.service.load(plain(h.item), h.ctx);
-  assert.deepEqual(h.calls, [['transactions', 2, 200], ['transactions', 202, 200], ['loans', 2, 200], ['settings', 2, 200]]);
+  assert.deepEqual(h.calls, [['transactions', 2, 1000], ['transactions', 202, 1000], ['loans', 2, 1000], ['settings', 2, 1000]]);
   assert.equal(snapshot.transactions[1].rowIndex, 202); assert.equal(snapshot.transactions[1].amount, 202);
   assert.equal(snapshot.transactions[0].dateObj.toISOString(), '2026-09-01T00:00:00.000Z');
   assert.equal(snapshot.settings.loanStartDate.toISOString(), '2026-01-01T00:00:00.000Z');

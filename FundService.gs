@@ -378,7 +378,7 @@ var FundService = (function () {
   function readTransactionSourcePage(year, startRow) {
     var ss = measureSourceRead_('transactionPage', 'openWorkbook', function () { return getFundSpreadsheet_(year); });
     return FundTransactionRepository.readSnapshot(ss, {
-      sheetName: TRANSACTION_SHEET_NAME, headers: TRANSACTION_HEADERS, normalizeHeader: normalizeHeader_, startRow: startRow, pageSize: 200,
+      sheetName: TRANSACTION_SHEET_NAME, headers: TRANSACTION_HEADERS, normalizeHeader: normalizeHeader_, startRow: startRow, pageSize: 1000,
       measure: function (phase, work) { return measureSourceRead_('transactionPage', phase, work); }
     });
   }
@@ -871,7 +871,7 @@ var FundService = (function () {
     if (!measureSourceRead_(scope, 'sourceCheck', function () { return ss.getSheetByName(part === 'transactions' ? TRANSACTION_SHEET_NAME : LOAN_SHEET_NAME); })) {
       throw new Error('Fund overview source sheet missing: ' + part);
     }
-    var page = { startRow: Math.max(2, startRow), limit: Math.max(1, Math.min(200, limit)), nextRow: 0 };
+    var page = { startRow: Math.max(2, startRow), limit: Math.max(1, Math.min(1000, limit)), nextRow: 0 };
     var rows;
     if (part === 'transactions') rows = readFundTransactions_(ss, page);
     else if (part === 'loans') rows = readLoanRows_(ss, page);

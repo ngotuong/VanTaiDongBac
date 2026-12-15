@@ -400,7 +400,20 @@ test('claim/lock latency consumes the absolute deadline and yields the newly cla
   const result = h.tick(); assert.equal(result.ok, true); assert.equal(h.published.length, 1);
   const next = h.queue.claimDue(h.context);
   assert.equal(next.due, true, 'a claim taken after the deadline must not strand an active seven-minute lease');
-  assert.deepEqual(plain(next.item.tasks[0]), ['manageMonth', 'NL_Dau', '2026-10']);
+  // Month table publishes first; the claimed cursor resumes at recent_500.
+  assert.deepEqual(plain(next.item.tasks[0]), ['manage', 'NL_Dau']);
+});
+
+test('a changed Transport input publishes its current-month table before the unfiltered recent_500 list', () => {
+  const h = harness(); h.queue.enqueue({ sheets: ['NL_VanChuyen'], full: true }, h.context); h.advance(15001);
+  h.finish();
+  const keys = h.published.map((p) => p.key);
+  const month = keys.indexOf('NL_VanChuyen:2026-10'); const recent = keys.indexOf('NL_VanChuyen:recent');
+  assert.ok(month >= 0 && recent > month, keys.join(','));
+  // Probe path: a changed manage sheet inserts its month table ahead of recent_500 too.
+  const probe = h.TransportSourceProbeService; const item = { inputHashes: {}, changedSheets: [], fastManagedSheets: [], priorityMonths: [] };
+  const run = probe.run(['probeInput', 'NL_Dau', 'manage', 'NL_Dau'], item, { readHash: () => 'new', getProperty: () => 'old', currentMonth: '2026-10', cachePresent: () => true });
+  assert.deepEqual(plain(run.added), [['manageMonth', 'NL_Dau', '2026-10'], ['manage', 'NL_Dau']]);
 });
 
 test('a narrow one-month scope does not retry forever after its priority report was already published', () => {

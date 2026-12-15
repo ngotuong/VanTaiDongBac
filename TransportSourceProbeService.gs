@@ -80,10 +80,13 @@ var TransportSourceProbeService = (function () {
         if (task[2] === 'manage') {
           item.changedSheets.push(task[1]);
           item.fastManagedSheets.push(task[1]);
-          var fast = [['manage', task[1]]];
+          // Month tables first: Vận hành opens on "Tháng này" and reads the
+          // month bundle; recent_500 (the slow unfiltered list) follows.
+          var fast = [];
           (item.priorityMonths || []).concat(context.currentMonth ? [context.currentMonth] : [])
             .filter(function (month, index, all) { return all.indexOf(month) === index; })
             .sort().reverse().forEach(function (month) { fast.push(['manageMonth', task[1], month]); });
+          fast.push(['manage', task[1]]);
           // Publish an input immediately; do not wait for 23 catalog/helper probes.
           return { result: { ok: true }, added: fast };
         }

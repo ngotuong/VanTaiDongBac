@@ -32,9 +32,10 @@ var TransportRefreshWorker = (function () {
     if (fastLane) tasks = tasks.concat([['publishGeneration', pairMonth], ['background']], fuelOptions);
     sheets.forEach(function (sheet) {
       if ((item.fastManagedSheets || []).indexOf(sheet) >= 0) return;
-      tasks.push(['manage', sheet]);
+      // Month tables first (the default Vận hành view), then recent_500.
       unique_((item.priorityMonths || []).concat(context.currentMonth ? [context.currentMonth] : []))
         .sort().reverse().forEach(function (month) { tasks.push(['manageMonth', sheet, month]); });
+      tasks.push(['manage', sheet]);
     });
     if (!fastLane && !item.fastDashboard && (item.refreshDashboard || item.full || (item.sheets || []).length)) tasks.push(['dashboard']);
     if (item.full) tasks.push(['discoverReports']);

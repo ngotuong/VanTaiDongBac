@@ -75,7 +75,10 @@ test('E1.3 editor wrappers run one batch and audit Supabase metadata only', () =
   assert.match(source, /guardLock\.waitLock\(30000\)/);
   assert.match(source, /properties\.deleteProperty\(parityProperty\)/);
   assert.match(realtime, /REPORT_CACHE_E1_PARITY_RUNNING_PROP = 'REPORT_CACHE_E1_PARITY_RUNNING'/);
-  assert.match(realtime, /startLock\.tryLock\(1000\)/);
+  // The tick still checks the parity flag under the script lock; it may wait
+  // longer for that lock (bounded) when a sleep primitive exists.
+  assert.match(realtime, /startLock\.tryLock\(lockWaitMs\)/);
+  assert.match(realtime, /var lockWaitMs = canWait \? Math\.max\(1000, Math\.min\(10000, waitUntil - new Date\(\)\.getTime\(\)\)\) : 1000;/);
   assert.match(realtime, /E1 report cache parity window is active/);
   assert.match(realtime, /props\.setProperty\(yearPropertyKey_\(REALTIME_TICK_RUNNING_CACHE_KEY\)/);
   assert.match(source, /realtimeRunningKey = 'SUPABASE_REALTIME_TICK_RUNNING' \+ \(activeYear \? '_' \+ activeYear : ''\)/);

@@ -874,7 +874,12 @@ var SupabaseService = (function () {
             if (fundResult && fundResult.reportRefresh && fundResult.reportRefresh.deferred) fundDeferred = fundResult.reportRefresh;
           });
           if (fundDeferred) return fundDeferred;
-          props.setProperty(yearPropertyKey_(REALTIME_QUEUE_PREFERENCE_PROP), 'transport');
+          // The Fund overview (balances) is the screen users wait on after a
+          // Fund edit; it now publishes within one tick, so let it run first.
+          // Its month-scoped Transport downstream is delayed 30 s anyway.
+          // (Production 16/12: preferring Transport here delayed the Fund
+          // overview by two ticks while other Transport work ran.)
+          props.setProperty(yearPropertyKey_(REALTIME_QUEUE_PREFERENCE_PROP), 'fund');
           return { queued: true, result: fundResult };
         }
         var fund = enqueueRefreshWithFallback_({ full: true, source: 'signal:fund:' + signal.eventType,

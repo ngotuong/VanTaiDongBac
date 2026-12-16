@@ -297,3 +297,11 @@ test('a successful queue request resolves the matching deferred sync status', ()
   assert.match(enqueueBlock, /'refresh_queue_deferred:' \+ clean_\(queueName\)[\s\S]*'ok'[\s\S]*Refresh request queued successfully/);
   assert.match(enqueueBlock, /catch \(err\)[\s\S]*'refresh_queue_deferred:' \+ clean_\(queueName\)[\s\S]*'error'/);
 });
+
+test('a drained Fund edit hands the next tick to Fund so its overview is not queued behind Transport', () => {
+  const source = read('SupabaseService.gs');
+  const drain = source.slice(source.indexOf('function drainSheetChangeSignals_('), source.indexOf('function getSheetSignalEventTypes_('));
+  const fundEdit = drain.slice(drain.indexOf('fundResult = syncFundSheetChange('));
+  assert.match(fundEdit, /if \(fundDeferred\) return fundDeferred;\s*(\/\/[^\n]*\n\s*)*props\.setProperty\(yearPropertyKey_\(REALTIME_QUEUE_PREFERENCE_PROP\), 'fund'\);/);
+  assert.doesNotMatch(fundEdit.slice(0, fundEdit.indexOf('return { queued: true, result: fundResult }')), /REALTIME_QUEUE_PREFERENCE_PROP\), 'transport'\)/);
+});

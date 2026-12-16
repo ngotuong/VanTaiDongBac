@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 
-function harness({ full = true, months = [], failDiscovery = false } = {}) {
+function harness({ full = true, months = [], failDiscovery = false, onSleep = null } = {}) {
   let now = 1000000;
   const props = new Map(); const scratch = new Map(); const calls = []; let failStage = ''; let slow = false;
   class ClockDate extends Date { constructor(...args) { super(...(args.length ? args : [now])); } }
@@ -28,7 +28,7 @@ function harness({ full = true, months = [], failDiscovery = false } = {}) {
     APP_CONFIG: { spreadsheetId: 'isolated', year: '2026' },
     PropertiesService: { getScriptProperties: () => context },
     LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
-    Utilities: { formatDate: () => '2026-10', getUuid: () => crypto.randomUUID(), DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (_algo, value) => Array.from(crypto.createHash('sha256').update(value).digest()) },
+    Utilities: { ...(onSleep ? { sleep: (ms) => { now += ms; onSleep(ms, props); } } : {}), formatDate: () => '2026-10', getUuid: () => crypto.randomUUID(), DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (_algo, value) => Array.from(crypto.createHash('sha256').update(value).digest()) },
     CacheService: { getScriptCache: () => ({ getAll: (keys) => Object.fromEntries(keys.filter((key) => scratch.has(key)).map((key) => [key, scratch.get(key)])), putAll: (values) => Object.entries(values).forEach(([k, v]) => scratch.set(k, v)) }) },
     SupabaseSyncStatusRepository: { upsert() {} }, FundSyncService: fundSync,
     FundTransactionService: { finishCapture: () => ({ ok: true }) },
@@ -139,4 +139,25 @@ test('Fund planner2 checkpoint upgrades to paged planner3 while preserving histo
   assert.equal(r.acknowledgement.acknowledged, true); assert.equal(r.full, true);
   for (const name of ['overview', 'transactions', 'loans']) assert.ok(h.calls.some(([n, m]) => n === name && m === '2026-05'));
   assert.equal(h.calls.filter(([n]) => n === 'catalog').length, 5);
+});
+
+test('a tick that finds the previous tick still running waits for it instead of skipping its minute', () => {
+  let sleeps = 0;
+  const h = harness({ onSleep: (ms, props) => { sleeps++; if (sleeps === 3) props.delete('SUPABASE_REALTIME_TICK_RUNNING_2026'); } });
+  h.props.set('SUPABASE_REALTIME_TICK_RUNNING_2026', JSON.stringify({ token: 'previous', expiresAt: Date.now() * 2 }));
+  const result = h.tick();
+  assert.equal(sleeps, 3);
+  assert.notEqual(result.skipped, true, 'the waiting tick runs the due Fund work');
+  assert.equal(result.step, 'fundPending');
+  assert.equal(h.props.has('SUPABASE_REALTIME_TICK_RUNNING_2026'), false, 'its own lease is released');
+});
+
+test('a tick gives up after the bounded wait when the previous tick never releases', () => {
+  let waited = 0;
+  const h = harness({ onSleep: (ms) => { waited += ms; } });
+  h.props.set('SUPABASE_REALTIME_TICK_RUNNING_2026', JSON.stringify({ token: 'stuck', expiresAt: Date.now() * 2 }));
+  const result = h.tick();
+  assert.equal(result.skipped, true); assert.match(result.reason, /still running/);
+  assert.ok(waited > 0 && waited <= 35000, String(waited));
+  assert.equal(h.calls.length, 0);
 });

@@ -48,6 +48,12 @@ var SupabaseService = (function () {
   var TRIP_NOTIFICATION_INTERVAL_MS = 5 * 60 * 1000;
   var NOTIFICATION_PIPELINE_FAILURE_THRESHOLD = 3;
   var REALTIME_TICK_RUNNING_TTL_SECONDS = 420;
+  // A long stage can carry a tick a few seconds past the next minute trigger.
+  // Skipping that trigger outright cost a whole extra minute of latency
+  // (Production 16/12: ticks of 68-88 s skipped the edit's own turn), so the
+  // next tick waits briefly for the previous one to release, then runs.
+  var REALTIME_TICK_PREVIOUS_WAIT_MS = 35000;
+  var REALTIME_TICK_PREVIOUS_POLL_MS = 2000;
   var REALTIME_HOUSEKEEPING_INDEX_PROP = 'SUPABASE_REALTIME_HOUSEKEEPING_INDEX';
   var REALTIME_FAIRNESS_PROP = 'SUPABASE_REALTIME_FAIRNESS';
   var TRANSPORT_SHEET_SYNC_RUNNING_TTL_SECONDS = 120;
@@ -246,31 +252,48 @@ var SupabaseService = (function () {
       var props = PropertiesService.getScriptProperties();
       var leaseToken;
       var fairness;
-      var startLock = LockService.getScriptLock();
-      if (!startLock.tryLock(1000)) {
-        return { ok: true, mode: 'tick', skipped: true, reason: 'Realtime start guard is busy.' };
+      var waitUntil = new Date().getTime() + REALTIME_TICK_PREVIOUS_WAIT_MS;
+      var canWait = typeof Utilities !== 'undefined' && typeof Utilities.sleep === 'function';
+      while (!leaseToken) {
+        var previousRunning = false;
+        var startLock = LockService.getScriptLock();
+        if (!startLock.tryLock(1000)) {
+          return { ok: true, mode: 'tick', skipped: true, reason: 'Realtime start guard is busy.' };
+        }
+        try {
+          if (props.getProperty(REPORT_CACHE_E1_PARITY_RUNNING_PROP) === 'true') {
+            return { ok: true, mode: 'tick', skipped: true, reason: 'E1 report cache parity window is active.' };
+          }
+          var running = {};
+          var runningRaw = props.getProperty(yearPropertyKey_(REALTIME_TICK_RUNNING_CACHE_KEY));
+          try { running = JSON.parse(runningRaw || '{}'); } catch (ignore) {}
+          if (Number(running.expiresAt || 0) > new Date().getTime()) {
+            previousRunning = true;
+          } else {
+            leaseToken = Utilities.getUuid();
+            props.setProperty(yearPropertyKey_(REALTIME_TICK_RUNNING_CACHE_KEY), JSON.stringify({ token: leaseToken, expiresAt: new Date().getTime() + REALTIME_TICK_RUNNING_TTL_SECONDS * 1000 }));
+            fairness = Number(props.getProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP)) || 0) + 1;
+            props.setProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP), String(fairness % 4));
+          }
+        } finally {
+          startLock.releaseLock();
+        }
+        if (previousRunning) {
+          if (!canWait || new Date().getTime() + REALTIME_TICK_PREVIOUS_POLL_MS > waitUntil) {
+            return {
+              ok: true,
+              mode: 'tick',
+              skipped: true,
+              reason: 'Previous syncRealtimeCache tick is still running.'
+            };
+          }
+          Utilities.sleep(REALTIME_TICK_PREVIOUS_POLL_MS);
+        }
       }
-      try {
-        if (props.getProperty(REPORT_CACHE_E1_PARITY_RUNNING_PROP) === 'true') {
-          return { ok: true, mode: 'tick', skipped: true, reason: 'E1 report cache parity window is active.' };
-        }
-        var running = {};
-        var runningRaw = props.getProperty(yearPropertyKey_(REALTIME_TICK_RUNNING_CACHE_KEY));
-        try { running = JSON.parse(runningRaw || '{}'); } catch (ignore) {}
-        if (Number(running.expiresAt || 0) > new Date().getTime()) {
-          return {
-            ok: true,
-            mode: 'tick',
-            skipped: true,
-            reason: 'Previous syncRealtimeCache tick is still running.'
-          };
-        }
-        leaseToken = Utilities.getUuid();
-        props.setProperty(yearPropertyKey_(REALTIME_TICK_RUNNING_CACHE_KEY), JSON.stringify({ token: leaseToken, expiresAt: new Date().getTime() + REALTIME_TICK_RUNNING_TTL_SECONDS * 1000 }));
-        fairness = Number(props.getProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP)) || 0) + 1;
-        props.setProperty(yearPropertyKey_(REALTIME_FAIRNESS_PROP), String(fairness % 4));
-      } finally {
-        startLock.releaseLock();
+      if (canWait && new Date().getTime() - tickStartedAt > 1000) {
+        console.log('realtime_tick_waited_ms:' + (new Date().getTime() - tickStartedAt));
+        // Budgets are relative to when this tick actually owns the worker.
+        tickStartedAt = new Date().getTime();
       }
 
     } catch (startError) {

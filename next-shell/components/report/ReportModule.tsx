@@ -11,6 +11,7 @@ import { usePublicationInvalidation } from '../platform/usePublicationInvalidati
 import { useVisibleRevalidation } from '../platform/useVisibleRevalidation';
 import { PayrollExplanationDialog } from './PayrollExplanationDialog';
 import { useWorkbookContext } from '../platform/WorkbookContextProvider';
+import { useHorizontalScrollAffordance } from '../platform/useHorizontalScrollAffordance';
 
 const TABS = [
   ['all', 'Tất Cả'],
@@ -270,6 +271,8 @@ export function ReportModule({ initialBundle, initialVehicleOwners = {}, initial
   const [status, setStatus] = useState(initialBundle ? (initialBundle.apiCached ? 'Dữ liệu từ API cache.' : 'Dữ liệu từ API.') : '');
   const latestRequest = useLatestAsyncRequest();
   const visiblePeriodRef = useRef({ mode: periodMode, fromMonth, toMonth });
+  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+  const tabsScroll = useHorizontalScrollAffordance(tabsScrollRef, tab);
   useEffect(() => { visiblePeriodRef.current = { mode: periodMode, fromMonth, toMonth }; }, [periodMode, fromMonth, toMonth]);
   const periodKey = reportPeriodKey(periodMode, fromMonth, toMonth, workbook.year);
   const financeMonths = useMemo(() => periodMode === 'year' ? availableMonths : monthsWithinRange(availableMonths, fromMonth, toMonth), [periodMode, availableMonths, fromMonth, toMonth]);
@@ -409,7 +412,7 @@ export function ReportModule({ initialBundle, initialVehicleOwners = {}, initial
 
   return <section id="reportsView" className="view active" data-next-report="true">
     <button type="button" data-shell-refresh hidden onClick={() => loadPeriod(periodMode, fromMonth, toMonth, false, true)} aria-hidden="true" tabIndex={-1}/>
-    <div className="sub-tabs-bar app-sticky-tabs" id="reportTabsBar" role="tablist" aria-label="Loại báo cáo">{TABS.map(([type, label]) => <button type="button" role="tab" aria-selected={tab === type} className={`sub-tab${tab === type ? ' active' : ''}`} data-report-tab={type} onClick={() => setTab(type)} key={type}>{label}</button>)}</div>
+    <div ref={tabsScrollRef} className="sub-tabs-bar app-sticky-tabs platform-scroll-tabs" id="reportTabsBar" role="tablist" aria-label="Loại báo cáo" data-scroll-left={tabsScroll.left ? 'true' : undefined} data-scroll-right={tabsScroll.right ? 'true' : undefined}>{TABS.map(([type, label]) => <button type="button" role="tab" aria-selected={tab === type} tabIndex={tab === type ? 0 : -1} className={`sub-tab${tab === type ? ' active' : ''}`} data-report-tab={type} onClick={() => setTab(type)} key={type}>{label}</button>)}</div>
     <section className="panel report-filter-panel cashflow-overview-filter-panel app-sticky-toolbar sticky-after-tabs" aria-label="Bộ lọc thời gian Báo cáo">
       <div className="report-filter-stack">
         <div className="report-filter-row-top">

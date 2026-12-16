@@ -138,7 +138,7 @@ test('sheet event storage outage is deferred without a trigger failure email', (
 test('a successful worker refresh retains a failed housekeeping result in the combined tick', () => {
   const h = harness({ sourceCost: 1000, failSource: 'poll:fuel' });
   const q = h.s.ManualReportRefreshQueueService;
-  q.claimNextDue = () => ({ due: true, key: 'transport', nextPreferredKey: 'fund', claims: {}, item: { full: false, months: ['2026-10'], tasks: [['manage', 'NL_Dau']], planVersion: 4, skipVerification: true } });
+  q.claimNextDue = () => ({ due: true, key: 'transport', nextPreferredKey: 'fund', claims: {}, item: { full: false, months: ['2026-10'], tasks: [['manage', 'NL_Dau']], planVersion: 5, skipVerification: true } });
   q.saveProgress = () => ({}); q.acknowledge = () => ({ acknowledged: true }); q.claimDue = () => ({ due: false });
   const r = h.tick(); assert.equal(r.stage, 'manage:NL_Dau'); assert.equal(r.acknowledgement.acknowledged, true);
   assert.equal(r.ok, false); assert.equal(r.housekeeping.result.source, 'fuel');

@@ -5,6 +5,7 @@ type Html2Canvas = (element: HTMLElement, options?: Record<string, unknown>) => 
 let html2CanvasLoader: Promise<Html2Canvas> | null = null;
 const EXPORT_BOTTOM_GUARD = 24;
 const EXPORT_RIGHT_GUARD = 2;
+const PAYROLL_EXPORT_HEIGHT_GUARD = 2;
 const EXPORT_OBJECT_URL_LIFETIME_MS = 60_000;
 const EXPORT_TARGET_SCALE = 2;
 const EXPORT_MIN_READABLE_SCALE = 0.75;
@@ -238,6 +239,32 @@ function normalizeExportLayout(card: HTMLElement) {
   card.querySelectorAll<HTMLElement>('[data-export-hidden]').forEach((element) => element.remove());
   if (!card.classList.contains('payroll-explanation-modal')) {
     card.querySelectorAll<HTMLDetailsElement>('details').forEach((details) => { details.open = true; });
+  } else {
+    // html2canvas clones the modal into a new document, restarting its entrance
+    // animation. Capture a fully opaque, stationary payroll surface.
+    card.style.setProperty('animation', 'none', 'important');
+    card.style.setProperty('transition', 'none', 'important');
+    card.style.setProperty('opacity', '1', 'important');
+    card.style.setProperty('transform', 'none', 'important');
+    card.style.setProperty('height', 'auto', 'important');
+    card.style.setProperty('min-height', '0', 'important');
+    // The rasterizer can drop inline SVG strokes. A text tick is painted in
+    // the same document as its badge; keep the live SVG and accessible name.
+    card.querySelectorAll<HTMLElement>('.payroll-explanation-check').forEach((check) => {
+      check.textContent = '✓';
+      check.style.setProperty('color', '#047857', 'important');
+      check.style.setProperty('font-family', 'Arial, sans-serif', 'important');
+      check.style.setProperty('font-size', '14px', 'important');
+      check.style.setProperty('font-weight', '700', 'important');
+      check.style.setProperty('line-height', '1', 'important');
+    });
+    // Its renderer can paint descendants of a closed <details> at the footer.
+    // Preserve disclosure state by omitting that content only from the clone.
+    card.querySelectorAll<HTMLDetailsElement>('details:not([open])').forEach((details) => {
+      Array.from(details.children).forEach((child) => {
+        if (child.tagName !== 'SUMMARY') child.remove();
+      });
+    });
   }
   card.style.setProperty('max-height', 'none', 'important');
   card.style.setProperty('overflow', 'visible', 'important');
@@ -289,6 +316,9 @@ export function measureRenderedExportWidth(card: HTMLElement) {
   const scrollOuterWidth = card.scrollWidth + borderLeft + borderRight;
   const descendantRight = Array.from(card.querySelectorAll<HTMLElement>('*')).reduce((right, element) => {
     const rect = element.getBoundingClientRect();
+    // Hidden descendants have a zero box at the viewport origin. The export
+    // stage is far offscreen, so treating that origin as content adds fake width.
+    if (rect.width === 0 && rect.height === 0) return right;
     return Math.max(right, rect.right - cardRect.left);
   }, 0);
   const descendantOuterWidth = descendantRight + paddingRight + borderRight;
@@ -435,6 +465,11 @@ export function partitionExportRowHeights(rowHeights: number[], maxHeight: numbe
 }
 
 function measureExportCardHeight(card: HTMLElement) {
+  if (card.classList.contains('payroll-explanation-modal')) {
+    // The scoped document layout is identical before and during rendering.
+    // Its footer already owns its padding; only guard subpixel border rounding.
+    return Math.ceil(card.getBoundingClientRect().height) + PAYROLL_EXPORT_HEIGHT_GUARD;
+  }
   const table = card.querySelector<HTMLElement>('table');
   const head = card.querySelector<HTMLElement>('.table-card-head');
   const legend = card.querySelector<HTMLElement>('.financial-donut, .donut-chart-wrapper');

@@ -1,7 +1,10 @@
 import 'server-only';
+import { TABLE_PAGE_SIZE } from './platform/table-contracts';
+import { cashflowInitialRange, cashflowPeriodParams } from './platform/cashflow-period';
 import { createFundBundleRepository } from '../../server/repositories/fund-bundle-repository.js';
 import { createFundRangeService } from '../../server/services/fund-range-service.js';
 import { createFundTransactionPageService } from '../../server/services/fund-transaction-page-service.js';
+import { assertFundSourceCoherence } from '../../server/services/fund-source-coherence.js';
 import { runtimeConfig } from '../../server/runtime-config.js';
 import { loadServerWorkbookContext } from './request-context.js';
 import { createServerApiClient } from './platform/server-api-client';
@@ -41,6 +44,7 @@ export async function loadCashflowSurface(input:{year?:unknown;surface?:unknown;
       loadCashflowSurface({...params,surface:'transactions'}),
       loadCashflowSurface({...params,surface:'loans'})
     ]);
+    assertFundSourceCoherence([overview,transactions,loans] as Array<{fundSourceVersion?:string}>);
     return {overview,transactions,loans};
   }
   if(surface==='all')return loadCashflowInitial(year,Boolean(input.forceRefresh));
@@ -142,17 +146,21 @@ export async function loadCashflowSurface(input:{year?:unknown;surface?:unknown;
 
 export async function loadCashflowInitial(yearInput?:unknown,forceRefresh=false):Promise<CashflowInitialData>{
   const workbook=await loadServerWorkbookContext({module:'cashflow',year:yearInput});
-  const year=validYear(workbook.year);const warnings:string[]=[];
-  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Ho_Chi_Minh',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
-  const datePart=(type:string)=>parts.find(part=>part.type===type)?.value||'';
-  const currentYear=datePart('year');const isCurrentYear=year===currentYear;
-  const month=isCurrentYear?`${currentYear}-${datePart('month')}`:'';
-  const load=<T>(surface:string,empty:T,monthly=false)=>loadCashflowSurface({year,surface,forceRefresh,...(monthly?{month}:{})}).catch(error=>{warnings.push(error instanceof Error?error.message:String(error));return empty;});
+  const year=validYear(workbook.year);const warnings:string[]=[];const readErrors:NonNullable<CashflowInitialData['readErrors']>={};
+  const range=cashflowInitialRange(year);
+  const period=cashflowPeriodParams(range.start,range.end);
+  const load=<T>(surface:keyof typeof readErrors,empty:T,filtered=false):Promise<T>=>loadCashflowSurface({year,surface,forceRefresh,...(filtered?{...period,page:1,pageSize:TABLE_PAGE_SIZE}:{})}).then(value=>value as T).catch(error=>{const message=error instanceof Error?error.message:String(error);warnings.push(message);readErrors[surface]=message;return empty;});
   const [overview,transactions,loans,options]=await Promise.all([
     load<FundOverview>('overview',{metrics:[],months:[],incomeCategories:[],expenseCategories:[]},true),
     load<FundTransactions>('transactions',{transactions:[],months:[]},true),
     load<FundLoans>('loans',{metrics:[],loans:[],recentRows:[],months:[]},true),
     load<FundOptions>('options',{})
   ]);
-  return {year,overview:overview as FundOverview,transactions:transactions as FundTransactions,loans:loans as FundLoans,options:options as FundOptions,warnings};
+  try { assertFundSourceCoherence([overview,transactions,loans]); }
+  catch(error){
+    const message=error instanceof Error?error.message:String(error);warnings.push(message);
+    for(const surface of ['overview','transactions','loans'] as const)readErrors[surface]=message;
+    return {year,overview:{metrics:[],months:[],incomeCategories:[],expenseCategories:[]},transactions:{transactions:[],months:[]},loans:{metrics:[],loans:[],recentRows:[],months:[]},options,warnings,readErrors};
+  }
+  return {year,overview:overview as FundOverview,transactions:transactions as FundTransactions,loans:loans as FundLoans,options:options as FundOptions,warnings,readErrors};
 }

@@ -63,6 +63,11 @@ function pipeline() {
     } },
     SupabaseSyncStatusRepository: { upsert() {} },
     SupabaseHttpClient: { callRpc(name, body) {
+      if (name === 'begin_report_publication') {
+        assert.equal(body.p_spreadsheet_id, 'synthetic-workbook');
+        assert.equal(body.p_source_data_version, version);
+        return [{ read_token: crypto.randomUUID() }];
+      }
       assert.equal(name, 'replace_payroll_explanation_month_v6');
       if (fail === 'payroll') throw new Error('injected payroll persistence failure');
       explanations.set(body.p_report_month, plain(body.p_rows)); operations.push(`v6:${body.p_report_month}`);
@@ -85,7 +90,7 @@ function pipeline() {
       props.set('SUPABASE_PENDING_TRANSPORT_REPORT_SYNC_2026', JSON.stringify({
         full: false, includeAll: false, months: [month], priorityMonths: [], priority: false,
         refreshDashboard: false, sheets: [], catalogs: [], notBefore: now,
-        planVersion: 4, reportDataVersion: staleVersion, tasks: [['report', month]],
+        planVersion: 5, reportDataVersion: staleVersion, tasks: [['report', month]],
         sources: ['safety:transport'], attempts: 0
       }));
     },

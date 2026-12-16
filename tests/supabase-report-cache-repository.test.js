@@ -56,14 +56,14 @@ test('Supabase report cache upserts one complete bundle with lowercase SHA-256 m
   const bundle = { overview: { details }, payroll: [['P']], vehicles: [['V']] };
   const row = repository.upsertBundle({
     spreadsheetId: 'sheet-1', reportMonth: '07/2026', bundle,
-    cacheVersion: 'v13', dataVersion: 'version-1', syncedAt: '2026-07-19T00:00:00.000Z'
+    cacheVersion: 'v13', dataVersion: 'version-1', readToken: 'synthetic-read-token', syncedAt: '2026-07-19T00:00:00.000Z'
   });
   const expectedHash = crypto.createHash('sha256').update(JSON.stringify(details), 'utf8').digest('hex');
   assert.deepEqual(plain(row), {
     spreadsheet_id: 'sheet-1', report_month: '07/2026',
     source_sheet_names: ['BC_TongQuan', 'BC_BangLuong', 'BC_TongHopXe', 'BC_TongHopDuAn'],
     payload: bundle, cache_version: 'v13', source_data_version: 'version-1',
-    details_hash: expectedHash, synced_at: '2026-07-19T00:00:00.000Z'
+    publication_read_token: 'synthetic-read-token', details_hash: expectedHash, synced_at: '2026-07-19T00:00:00.000Z'
   });
   assert.deepEqual(plain(calls.upserts), [{
     tableName: 'report_bundles', values: [plain(row)], onConflict: 'spreadsheet_id,report_month'

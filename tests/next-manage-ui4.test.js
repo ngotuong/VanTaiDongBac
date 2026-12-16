@@ -70,7 +70,8 @@ test('UI-4 totals are scoped to the complete filtered result and all edit dropdo
   assert.match(source, /formatQuantity\(totalLiters\)/);
   assert.match(source, /replace\(\/\\s\*\(\?:₫\|đ\)\\s\*\$\/i,''\)/);
   assert.doesNotMatch(source, /toLocaleString\('vi-VN'\)\} đ/);
-  assert.match(source, /params:\{formType:'',year\}/);
+  assert.match(source, /useEntryCatalogs\(initialCatalogs, year/);
+  assert.match(read('next-shell/components/platform/useEntryCatalogs.ts'), /params: \{ formType: '', year \}/);
   assert.doesNotMatch(source, /const totalTrips=pageRows\.reduce/);
 });
 

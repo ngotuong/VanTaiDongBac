@@ -23,8 +23,13 @@ try {
         insert into catalog_bundles(catalog_key,payload) values ('catalogs:all','{"source":"legacy"}'),('fund_catalog:2026:partners','{"source":"fund"}');
         insert into manage_data_bundles(sheet_name,filter_key,payload) values ('NL_Dau','recent_500','{"source":"legacy"}');`);
     }
+    if (file === '028_report_publication_ordering.sql') {
+      sql("insert into report_bundles(spreadsheet_id,report_month,payload,cache_version,source_data_version) values ('ordering-baseline-row','12/2026','{}','v13','2000');");
+    }
     sql(fs.readFileSync(path.join(root, 'supabase/migrations', file), 'utf8'));
   }
+  //029 bootstraps closed; isolated fixtures explicitly activate publication.
+  sql("select * from set_report_publication_paused(false,1,'Isolated SQL fixture activation');");
   assert.equal(sql("select payload->>'source' from startup_bundles where form_type='2026:vanChuyen';").trim(), 'legacy');
   assert.equal(sql("select payload->>'source' from catalog_bundles where catalog_key='transport:2026:catalogs:all';").trim(), 'legacy');
   assert.equal(sql("select payload->>'source' from manage_data_bundles where sheet_name='2026:NL_Dau' and filter_key='recent_500';").trim(), 'legacy');
@@ -84,7 +89,7 @@ try {
   const publicationCall = `set role service_role; select status||':'||publication_id||':'||generation_id from publish_sync_generation_pair(
     '${secondGenerationClaim}','${publicationLease}','2026','copy-canary-sheet-2026','10/2026','generation-sql-2','report-v2','v13','2026-11-09T01:00:02Z',
     array['BC_TongQuan','BC_BangLuong'],'{"report":true}'::jsonb,repeat('a',64),
-    array['BC_TongQuan','NL_VanChuyen'],'{"dashboard":true}'::jsonb,repeat('b',64),'sql-d4','preview'
+    array['BC_TongQuan','NL_VanChuyen'],'{"dashboard":true}'::jsonb,repeat('b',64),'sql-d4','preview',(select read_token from begin_report_publication('copy-canary-sheet-2026','report-v2'))
   );`;
   assert.match(sql(publicationCall).trim(), /^published:\d+:generation-sql-2$/);
   assert.match(sql(publicationCall).trim(), /^published:\d+:generation-sql-2$/, 'ambiguous retry must be idempotent');
@@ -102,7 +107,7 @@ try {
   const productionLease = sql("select lease_token from sync_generations where event_key='sg_sql_prod_00001';").trim();
   assert.match(sql(`set role service_role; select status||':'||generation_id from publish_sync_generation_pair(
     'sg_sql_prod_00001','${productionLease}','2026','production-canary-sheet','10/2026','generation-prod','report-prod','v13',now(),
-    array['BC_TongQuan'],'{"report":true}'::jsonb,repeat('a',64),array['BC_TongQuan'],'{"dashboard":true}'::jsonb,repeat('b',64),'sql-d5','production'
+    array['BC_TongQuan'],'{"report":true}'::jsonb,repeat('a',64),array['BC_TongQuan'],'{"dashboard":true}'::jsonb,repeat('b',64),'sql-d5','production',(select read_token from begin_report_publication('production-canary-sheet','report-prod'))
   );`).trim(), /^published:generation-prod$/);
   assert.equal(sql("select audience||':'||count(*) from publication_invalidations where spreadsheet_id='production-canary-sheet' group by audience;").trim(), 'production:1');
   assert.equal(sql("select shadow_result from sync_generations where event_key='sg_sql_prod_00001';").trim(), 'published_production');
@@ -127,7 +132,7 @@ try {
   const raceCompleted = new Promise((resolve, reject) => { raceWinner.once('error', reject); raceWinner.once('close', code => code === 0 ? resolve() : reject(new Error(raceError))); });
   raceWinner.stdin.end(`begin; set role service_role; select status from publish_sync_generation_pair(
     'sg_sql_race_a00001','${raceLeaseA}','2026','production-race-sheet','10/2026','generation-race','race-v1','v13',now(),
-    array['BC_TongQuan'],'{"report":"winner"}'::jsonb,repeat('a',64),array['BC_TongQuan'],'{"dashboard":"winner"}'::jsonb,repeat('b',64),'sql-d5','production'
+    array['BC_TongQuan'],'{"report":"winner"}'::jsonb,repeat('a',64),array['BC_TongQuan'],'{"dashboard":"winner"}'::jsonb,repeat('b',64),'sql-d5','production',(select read_token from begin_report_publication('production-race-sheet','race-v1'))
   ); select pg_sleep(2); commit;`);
   for (let attempt = 0; attempt < 100 && !raceOutput.includes('published'); attempt++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(raceOutput, /published/);
@@ -246,5 +251,7 @@ try {
   assert.equal(sql("select count(*) from write_job_logs where job_id='sql-manual-retry' and message='Write job manually retried.';").trim(), '1');
   console.log('Audit SQL retry PASS: persisted year, exact failed snapshot, worker ownership and reconciliation ABA guard.');
   console.log('R8 SQL worker/repository PASS: real claims, owned updates, terminal logs, fault isolation and exhausted lease recovery; Sheet boundary synthetic.');
-  console.log('R8 SQL PASS: migrations 001–027, multi-year cache copy/idempotency, server-only workbook registry/transactional activation, sync timeline isolation, generation outbox dispatch/lease/retry/shadow/exact quarantine, audience-scoped atomic publication/invalidation/RLS, v5/v6 isolation, service-only sequence allocation, permissions, exhausted leases, stale retry, and concurrent disjoint claims.');
+  await (await import('./test-producer-dispatch-sql.mjs')).runProducerDispatchChecks({ sql, spawn, name });
+  await (await import('./test-report-publication-sql.mjs')).runPublicationChecks({ sql, spawn, name });
+  console.log('R8 SQL PASS: migrations 001–031, multi-year cache copy/idempotency, server-only workbook registry/transactional activation, sync timeline isolation, generation outbox dispatch/lease/retry/shadow/exact quarantine, audience-scoped atomic publication/invalidation/RLS, v5/v6 isolation, service-only sequence allocation, permissions, exhausted leases, stale retry, and concurrent disjoint claims.');
 } finally { try { docker(['rm', '--force', name]); } catch {} }

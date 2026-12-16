@@ -1,3 +1,5 @@
+const { assertFundSourceCoherence } = require('./fund-source-coherence.js');
+
 function createFundRangeService() {
   const text = (value) => String(value == null ? '' : value).trim();
   const number = (value) => {
@@ -30,6 +32,7 @@ function createFundRangeService() {
 
   function buildOverviewRange(input, startDate, endDate) {
     const payloads = Array.isArray(input) ? input : [input];
+    assertFundSourceCoherence(payloads);
     const openingPayload = payloads[0] || {};
     const latestPayload = payloads[payloads.length - 1] || openingPayload;
     const incomeAll = payloads.flatMap((payload) => (payload.incomeCategories || []).flatMap((item) => item.details || []));
@@ -110,6 +113,7 @@ function createFundRangeService() {
   }
 
   function mergeTransactionBundles(payloads, startDate, endDate) {
+    const source = assertFundSourceCoherence(payloads);
     const seen = new Set();
     const transactions = [];
     payloads.forEach((payload) => (payload.transactions || []).forEach((row) => {
@@ -127,6 +131,7 @@ function createFundRangeService() {
     }, 0);
     return {
       ok: true,
+      ...source,
       months: payloads.flatMap((item) => item.months || []).filter((item, index, all) => all.findIndex((candidate) => candidate.key === item.key) === index),
       transactions,
       totalRows: transactions.length,

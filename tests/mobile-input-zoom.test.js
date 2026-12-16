@@ -32,18 +32,20 @@ test('mobile zoom guard keeps the approved compact control geometry unchanged', 
   );
 });
 
-test('final mobile period lock keeps Fund dates readable without horizontal overflow', () => {
-  const lock = platformCss.slice(platformCss.indexOf('Mobile period filter legibility lock'));
+test('final mobile period lock isolates Fund filter rows from the desktop display-contents grid', () => {
+  const lock = platformCss.slice(platformCss.indexOf('Quỹ shared-filter grid contract'));
 
   assert.match(lock, /@media \(max-width: 480px\)/);
-  assert.match(lock, /cashflow-overview-filter-panel \.cashflow-filter-stack \{[\s\S]*grid-template-columns: minmax\(0, 1fr\) !important;[\s\S]*grid-template-areas: none !important/);
-  assert.match(lock, /cashflow-overview-filter-panel \.cashflow-filter-row-top \{[\s\S]*display: grid !important;[\s\S]*grid-template-columns: minmax\(0, 1fr\) !important;[\s\S]*grid-template-areas: none !important/);
-  assert.match(lock, /cashflow-overview-filter-panel \.cashflow-filter-row-bottom \{[\s\S]*grid-area: auto !important/);
-  assert.match(lock, /cashflow-overview-filter-panel \.cashflow-quick-period-select\.platform-content-select[\s\S]*grid-area: auto !important;[\s\S]*width: 100% !important;[\s\S]*max-width: none !important/);
+  assert.match(lock, /cashflow-shared-filter \.cashflow-filter-grid \{[\s\S]*display: grid !important;[\s\S]*grid-template-areas:[\s\S]*"dates quick"[\s\S]*"search action" !important/);
+  assert.match(lock, /@media \(max-width: 480px\)[\s\S]*cashflow-shared-filter \.cashflow-filter-grid \{[\s\S]*--cashflow-mobile-separator-width: 11px;[\s\S]*grid-template-columns: minmax\(0, 1fr\) var\(--cashflow-mobile-separator-width\) minmax\(0, 1fr\) !important;[\s\S]*"dates dates dates"[\s\S]*"quick spacer action"[\s\S]*"search search search" !important/);
+  assert.match(lock, /cashflow-shared-filter \.cashflow-filter-row-bottom \{[\s\S]*display: grid !important;[\s\S]*grid-template-columns: minmax\(0, 1fr\) var\(--cashflow-mobile-separator-width\) minmax\(0, 1fr\) !important/);
+  assert.match(lock, /cashflow-shared-filter \.cashflow-date-input \{[\s\S]*width: 100% !important;[\s\S]*min-width: 0 !important;[\s\S]*max-width: none !important/);
+  assert.match(lock, /cashflow-shared-filter \.cashflow-filter-actions \{[\s\S]*width: 100% !important;[\s\S]*min-width: 0 !important;[\s\S]*max-width: none !important/);
+  assert.match(lock, /cashflow-shared-filter \.cashflow-quick-period-select\.platform-content-select[\s\S]*width: 100% !important;[\s\S]*max-width: none !important/);
 });
 
 test('final Report quick-period lock wins the late 14px rule on mobile', () => {
-  const marker = platformCss.indexOf('Mobile period filter legibility lock');
+  const marker = platformCss.indexOf('Quỹ shared-filter grid contract');
   const lateCompactRule = platformCss.indexOf('font-size: 14px !important', platformCss.indexOf('Report month-filter contract'));
   const lock = platformCss.slice(marker);
 

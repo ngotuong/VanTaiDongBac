@@ -68,8 +68,8 @@ test('Cashflow publishes real page update metadata after initial and successful 
 
   assert.match(module, /publishDataSourceMeta\(pageMetaPayload\)/);
   assert.match(module, /setPageMetaPayload\(nextOverview\)/);
-  assert.match(flat(module), /cacheMonth \? \{ month: cacheMonth \}/);
-  assert.match(server, /monthly\?\{month\}:\{\}/);
+  assert.match(flat(module), /cashflowPeriodParams\(range.start, range.end\)/);
+  assert.match(server, /filtered\?\{\.\.\.period,page:1,pageSize:TABLE_PAGE_SIZE\}:\{\}/);
   assert.match(helper, /Asia\/Ho_Chi_Minh/);
   assert.match(helper, /new CustomEvent\('vtdb:dashboard-meta'/);
   assert.doesNotMatch(module, /Vui lòng chờ/);
@@ -169,10 +169,10 @@ test('Loan entry form uses grouped vector-labelled touch-safe controls', () => {
   assert.match(module, /item\.nonFund \? ' · Không qua Quỹ'/);
 });
 
-test('Cashflow paginates every long data table at 20 rows and removes technical helper copy', () => {
+test('Cashflow paginates every long data table with the shared page size and removes technical helper copy', () => {
   const module = read('next-shell/components/cashflow/CashflowModule.tsx');
 
-  assert.match(module, /const PAGE_SIZE = 20/);
+  assert.match(module, /const PAGE_SIZE = TABLE_PAGE_SIZE/);
   assert.match(module, /loanSummaryPage/);
   assert.match(module, /catalogPage/);
   assert.match(flat(module), /pageRows = rows\.slice\(\(currentPage - 1\) \* PAGE_SIZE, currentPage \* PAGE_SIZE\)/);
@@ -297,12 +297,11 @@ test('Shared filter toolbar aligns controls and renders one consistent select ch
   const manage = read('next-shell/components/manage/ManageReadOnlyModule.tsx');
   const css = read('next-shell/app/platform.css');
 
-  assert.match(cashflow, /className="cashflow-filter-row-top">[\s\S]*className="cashflow-filter-row-bottom"[\s\S]*cashflow-quick-period-select/);
-  assert.match(cashflow, /className="cashflow-filter-row-search">[\s\S]*cashflow-filter-search-input[\s\S]*cashflow-filter-actions[\s\S]*cashflow-filter-add/);
+  assert.match(cashflow, /cashflow-filter-stack cashflow-filter-grid[\s\S]*className="cashflow-filter-row-bottom"[\s\S]*cashflow-quick-period-select[\s\S]*cashflow-filter-search-input[\s\S]*cashflow-filter-actions[\s\S]*cashflow-filter-add/);
   assert.match(manage, /cashflow-filter-row-top[\s\S]*cashflow-filter-row-bottom[\s\S]*cashflow-quick-period-select[\s\S]*cashflow-filter-row-search[\s\S]*manage-card-search-input[\s\S]*manage-add-top-btn/);
   assert.match(css, /Shared filter-toolbar contract/);
   assert.match(css, /grid-template-columns: minmax\(0, 1fr\) max-content !important;[\s\S]*grid-template-areas:\s*"dates quick"\s*"search action" !important;/);
-  assert.match(css, /\.cashflow-overview-filter-panel :is\(\.cashflow-filter-row-top, \.cashflow-filter-row-search\) \{[\s\S]*display: contents !important;/);
+  assert.match(css, /Quỹ shared-filter grid contract[\s\S]*cashflow-shared-filter \.cashflow-filter-grid \{[\s\S]*grid-template-areas:[\s\S]*"dates quick"[\s\S]*"search action" !important;/);
   assert.match(css, /Unified filter-control contract/);
   assert.match(css, /select\.platform-content-select \{[\s\S]*appearance: none !important;[\s\S]*background-image: url\([\s\S]*font-weight: 500 !important;[\s\S]*text-align: left !important;/);
   assert.match(css, /background-position: right 10px center !important;/);
@@ -409,6 +408,21 @@ test('Cashflow list tables share history density, zebra rows, and a balanced mob
   assert.match(css, /tbody tr:not\(\.cashflow-pending-row\):nth-child\(even\) > td \{[\s\S]*background-color: #f8fafc !important;/);
   assert.match(css, /\.fund-loan-partner-cell \{[\s\S]*font-weight: 800 !important;/);
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.fund-loan-history-head \{[\s\S]*grid-template-columns: minmax\(0, 1fr\) auto !important;/);
+});
+
+test('Cashflow mobile tabs and loan tables expose horizontal overflow without clipping the selected context', () => {
+  const module = read('next-shell/components/cashflow/CashflowModule.tsx');
+  const css = read('next-shell/app/platform.css');
+
+  assert.match(module, /import \{ useHorizontalScrollAffordance \} from '..\/platform\/useHorizontalScrollAffordance'/);
+  assert.match(module, /data-scroll-left=\{fundTabsScroll\.left/);
+  assert.match(module, /data-scroll-right=\{fundTabsScroll\.right/);
+  assert.match(module, /tabIndex=\{tab === value \? 0 : -1\}/);
+  assert.match(module, /\['ArrowLeft', 'ArrowRight', 'Home', 'End'\]/);
+  assert.match(module, /aria-label="Bảng các khoản vay, cuộn ngang để xem đủ cột"/);
+  assert.match(module, /aria-label="Bảng lịch sử vay và trả, cuộn ngang để xem đủ cột"/);
+  assert.match(css, /:is\(\.cashflow-scroll-tabs, \.platform-scroll-tabs\)\[data-scroll-right="true"\][\s\S]*mask-image: linear-gradient/);
+  assert.match(css, /\.cashflow-horizontal-scroll\[data-scroll-right="true"\] > \.cashflow-scroll-edge-right/);
 });
 
 test('Fund opening settings share the standard date and numeric input contracts', () => {

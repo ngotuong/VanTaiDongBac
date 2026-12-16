@@ -25,6 +25,14 @@ export type PayrollExplanation = {
     driverCount: number; rate: number | null; tripSalary: number; operationsKpiAdjustment: number;
     targetAfterAdjustment: number; finalTripSalary: number; kpiSource: string;
     dailyEvidenceStatus: 'not_applicable' | PayrollReconciliationStatus;
+    progressiveBasis?: {
+      method: 'vehicle_progressive_average'; mode: '1_LAI' | 'NHIEU_LAI';
+      baseThreshold: number; operationsKpiAdjustment: number; inheritedTrips: number;
+      inheritanceGroup: string; inheritanceType: string; transferDate: string; effectiveThreshold: number;
+      vehicleTrips: number; lowTrips: number; highTrips: number;
+      lowRate: number | null; highRate: number | null; averageRate: number | null;
+      calculatedSalary: number | null; source: string;
+    };
     rateBasis: null | {
       vehicleTripsReported: number; vehicleTripsAfterTerminationCutoff: number;
       operationsKpiAdjustment: number; threshold: number; terminationCutoffDate: string;
@@ -52,7 +60,13 @@ export type PayrollExplanation = {
   roleEvidence: null | {
     kind: 'manager' | 'recruiter' | 'employee'; reportedReward: number; managementBonusTotal: number;
     managementBonusBeforeInheritanceTotal: number; inheritanceAdjustmentTotal: number;
-    recruitmentBonusTotal: number; explainedRewardTotal: number; otherReward: number; source: string;
+    recruitmentBonusTotal: number; explainedRewardTotal: number | null; otherReward: number | null; source: string;
+    salaryMode?: {
+      status: 'applied' | 'needs_review'; name: string; effectiveFrom: string; effectiveTo: string;
+      source: 'DM_CheDoLuong'; reason?: string;
+    };
+    payableManagementBonusTotal?: number | null;
+    payableRecruitmentBonusTotal?: number | null;
     managerRows: Array<{
       vehicle: string; project: string; totalTrips: number; recruitmentBonus: number; milestone112: number;
       milestone140: number; milestone168: number; managementBonusBeforeInheritance: number;

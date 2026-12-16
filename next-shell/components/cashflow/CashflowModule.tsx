@@ -17,10 +17,15 @@ import { useDialogFocusTrap } from '../platform/useDialogFocusTrap';
 import { useSwipeDismiss } from '../platform/useSwipeDismiss';
 import { confirmDiscardUnsavedChanges } from '../platform/unsaved-form';
 import { useVisibleRevalidation } from '../platform/useVisibleRevalidation';
+import { useHorizontalScrollAffordance } from '../platform/useHorizontalScrollAffordance';
+import { TABLE_PAGE_SIZE } from '../../lib/platform/table-contracts';
+import { cashflowToday, cashflowInitialRange, cashflowPeriodParams } from '../../lib/platform/cashflow-period';
+import { cashflowReadIdentity, createCashflowReadStatus } from '../../lib/platform/cashflow-read-status';
+import type { CashflowReadCoverage, CashflowReadInput, CashflowReadScope, CashflowReadToken, CashflowReadView } from '../../lib/platform/cashflow-read-status';
 
 const api = createClientApiClient();
 const FUND_COMMAND_LABELS: Record<string, string> = { addFundTransactions: 'Thêm giao dịch', updateFundTransaction: 'Sửa giao dịch', deleteFundTransaction: 'Xóa giao dịch', addFundDebtPayment: 'Thanh toán công nợ', addFundLoan: 'Thêm khoản vay', addFundLoanPayment: 'Thanh toán khoản vay', saveFundCatalogItem: 'Lưu danh mục', deleteFundCatalogItem: 'Xóa danh mục', updateFundSettings: 'Lưu thiết lập' };
-const PAGE_SIZE = 20;
+const PAGE_SIZE = TABLE_PAGE_SIZE;
 const CUSTOM_RANGE_DEBOUNCE_MS = 280;
 const cashflowResponseCache = new Map<string, unknown>();
 const cashflowInflight = new Map<string, Promise<unknown>>();
@@ -41,7 +46,7 @@ const TABS: Array<[CashflowTab, string]> = [
 const money = (value: unknown) => Number(value || 0).toLocaleString('vi-VN');
 const amount = (value: unknown) => Number(String(value || '').replace(/[^\d-]/g, '')) || 0;
 const localDateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-const today = () => localDateKey(new Date());
+const today = cashflowToday;
 const requestId = () => `next-${Date.now()}-${crypto.randomUUID()}`;
 const dateKey = (row: FundTransaction) => {
   const raw = String(row.date || row.dateText || '');
@@ -221,7 +226,7 @@ async function readSurface<T>(year: string, view: string, params: Record<string,
       cache: 'no-store',
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Không tải được dữ liệu Thu chi (${response.status}).`);
+    if (!response.ok || payload.ok === false) throw new Error(payload.error || `Không tải được dữ liệu Thu chi (${response.status}).`);
     cashflowResponseCache.set(key, payload);
     return payload;
   })();
@@ -234,7 +239,7 @@ async function readSurface<T>(year: string, view: string, params: Record<string,
 }
 
 function rangeFor(period: Period) {
-  const end = new Date();
+  const end = new Date(`${today()}T12:00:00`);
   const start = new Date(end);
   if (period === 'today') return { start: today(), end: today() };
   if (period === '7days') start.setDate(end.getDate() - 6);
@@ -318,7 +323,7 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
   const canWrite = !context.workbook.readOnly && (context.user.role === 'admin' || context.user.role === 'operator');
   const currentYear = today().slice(0, 4);
   const initialPeriod: Period = year === currentYear ? 'thisMonth' : 'recent';
-  const initialRange = year === currentYear ? rangeFor('thisMonth') : { start: `${year}-01-01`, end: `${year}-12-31` };
+  const initialRange = cashflowInitialRange(year);
   const [tab, setTab] = useState<CashflowTab>('overview');
   const [overview, setOverview] = useState(initialData.overview);
   const [transactions, setTransactions] = useState(initialData.transactions);
@@ -331,9 +336,11 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
   const [settingsEdit, setSettingsEdit] = useState<FundSettings>(initialData.options.settings || { cashOpening: 0, bankOpening: 0, dataStartDate: '', loanStartDate: '' });
   const [catalog, setCatalog] = useState<FundCatalog>(initialData.catalog || { rows: [] });
   const [group, setGroup] = useState('incomeCategories');
-  const [busy, setBusy] = useState(false);
+  const [commandBusy, setBusy] = useState(false);
+  const [readPending, setReadPending] = useState(0);
+  const busy = commandBusy || readPending > 0;
   const [message, setMessage] = useState(initialError || initialData.warnings[0] || '');
-  const [error, setError] = useState(Boolean(initialError));
+  const [error, setError] = useState(false);
   const [formError, setFormError] = useState('');
   const [jobs, setJobs] = useState<FundWriteJob[]>([]);
   const [period, setPeriod] = useState<Period>(initialPeriod);
@@ -380,14 +387,58 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
   const catalogPrefetchStarted = useRef(false);
   const expectedTransactionRef = useRef<FundTransaction | null>(null);
   const refreshAfterJobRef = useRef<() => Promise<void>>(async () => {});
-  const loadSharedRangeRef = useRef<(range: { start: string; end: string }, force?: boolean, cacheMonth?: string) => Promise<void>>(async () => {});
+  const loadSharedRangeRef = useRef<(range: { start: string; end: string }, force?: boolean, background?: boolean) => Promise<void>>(async () => {});
   const sharedRangeRequestRef = useRef(0);
+  const foregroundReadsRef = useRef(new Set<number>());
   const transactionPageRequestRef = useRef(0);
   const transactionFilterMountedRef = useRef(false);
+  const transactionFilterViewRef = useRef<CashflowTab>(tab);
   const loadTransactionPageRef = useRef<(view: 'transactions' | 'debts', page: number, search: string, partner: string) => Promise<void>>(async () => {});
   const appliedRangeRef = useRef(`${initialRange.start}|${initialRange.end}`);
   const intentIdsRef = useRef<Record<string, string>>({});
-  const visibleQueryRef = useRef({ tab, startDate, endDate, group });
+  const visibleQueryRef = useRef({ year, tab, startDate, endDate, group, search: query, partner: debtPartner, page: txPage });
+  const [readStatus] = useState(() => {
+    const status = createCashflowReadStatus();
+    const input = { year, startDate: initialRange.start, endDate: initialRange.end, page: 1, search: '' };
+    for (const scope of ['overview', 'transactions', 'loans'] as const) {
+      const identity = cashflowReadIdentity(scope, input);
+      const failure = initialError || initialData.readErrors?.[scope] || (!initialData.readErrors ? initialData.warnings[0] : '');
+      if (failure) status.fail(status.begin(scope, identity), failure);
+      else status.seed(scope, identity);
+    }
+    return status;
+  });
+  const [readFailures, setReadFailures] = useState(() => readStatus.list());
+  const readInput: CashflowReadInput = { year, startDate, endDate, group, search: query, partner: debtPartner, page: txPage };
+  const readFailure = readFailures.find((failure) => failure.scope === tab && failure.key === cashflowReadIdentity(tab, readInput).key)
+    || (['overview', 'transactions', 'loans'].includes(tab) ? readFailures.find((failure) => failure.scope === 'range' && failure.context === cashflowReadIdentity('range', readInput).context) : undefined);
+  const invalidPeriod = tab !== 'debts' && tab !== 'catalog' && !(startDate && endDate && startDate <= endDate && startDate.startsWith(`${year}-`) && endDate.startsWith(`${year}-`));
+  const readView: CashflowReadView = readFailure || invalidPeriod ? 'error' : readStatus.view(tab, cashflowReadIdentity(tab, readInput));
+  const financialReady = readView === 'ready' || readView === 'refreshing';
+  const beginRead = (scope: CashflowReadScope, overrides: Partial<CashflowReadInput> = {}) => {
+    const token = readStatus.begin(scope, cashflowReadIdentity(scope, { ...readInput, ...overrides }));
+    setReadFailures(readStatus.list());
+    return token;
+  };
+  const currentRead = (token: CashflowReadToken) => readStatus.current(token)
+    && (token.scope === 'range' || token.scope === visibleQueryRef.current.tab)
+    && token.key === cashflowReadIdentity(token.scope, visibleQueryRef.current).key;
+  const finishRead = (token: CashflowReadToken, failure?: unknown, covered: CashflowReadCoverage[] = []) => {
+    if (!currentRead(token)) return;
+    if (failure === undefined) readStatus.succeed(token, covered);
+    else readStatus.fail(token, failure instanceof Error ? failure.message : String(failure));
+    setReadFailures(readStatus.list());
+  };
+  const startReadLoading = (token: CashflowReadToken) => {
+    foregroundReadsRef.current.add(token.sequence);
+    setReadPending(foregroundReadsRef.current.size);
+  };
+  const finishReadLoading = (token: CashflowReadToken) => {
+    readStatus.end(token);
+    setReadFailures(readStatus.list());
+    foregroundReadsRef.current.delete(token.sequence);
+    setReadPending(foregroundReadsRef.current.size);
+  };
   const [writeApi] = useState(() => createRetrySafeWriteClient(api, undefined, { userId: context.user.id, year }));
   const postFundCommand = async <T,>(action: string, options: ApiRequestOptions): Promise<T> => {
     const result = await writeApi.post<T & FundWriteJob>(action, options);
@@ -420,8 +471,8 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
     publishDataSourceMeta(pageMetaPayload);
   }, [pageMetaPayload]);
   useEffect(() => {
-    visibleQueryRef.current = { tab, startDate, endDate, group };
-  }, [tab, startDate, endDate, group]);
+    visibleQueryRef.current = { year, tab, startDate, endDate, group, search: query, partner: debtPartner, page: txPage };
+  }, [year, tab, startDate, endDate, group, query, debtPartner, txPage]);
   useEffect(() => {
     if (!canWrite) return;
     let active = true;
@@ -489,129 +540,167 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
   }, [drawer, deletingTransaction, deletingCatalogRow]);
 
   const refresh = async (view: CashflowTab = tab, force = false, bypassClientCache = false, pageOverride = txPage) => {
-    setBusy(true);
-    setMessage('Đang tải dữ liệu Thu chi…');
-    setError(false);
+    if (readFailure?.scope === 'range' && ['overview', 'transactions', 'loans'].includes(view)) {
+      return loadSharedRangeRef.current({ start: startDate, end: endDate }, force, true);
+    }
+    const readToken = beginRead(view, { page: pageOverride });
+    startReadLoading(readToken);
     showToast('Đang tải dữ liệu Thu chi…', 'loading');
     try {
       if (view === 'overview') {
-        const next = await readSurface<FundOverview>(year, 'overview', { startDate, endDate }, force, bypassClientCache);
+        const next = await readSurface<FundOverview>(year, 'overview', cashflowPeriodParams(startDate, endDate), force, bypassClientCache);
+        if (!currentRead(readToken)) return;
         setOverview(next);
         setPageMetaPayload(next);
     } else if (view === 'transactions') {
-      const transactionPeriod: Record<string, string> = (period === 'thisMonth' || period === 'lastMonth') && transactions.selectedMonth ? { month: transactions.selectedMonth } : { startDate, endDate };
+      const transactionPeriod = cashflowPeriodParams(startDate, endDate);
       const next = await readSurface<FundTransactions>(year, 'transactions', { ...transactionPeriod, search: query, page: String(pageOverride), pageSize: String(PAGE_SIZE) }, force, bypassClientCache);
+      if (!currentRead(readToken)) return;
       setTransactions(next);
       setTxPage(next.page || pageOverride);
       setPageMetaPayload(next);
     } else if (view === 'debts') {
       const next = await readSurface<FundTransactions>(year, 'transactions', { startDate: `${year}-01-01`, endDate: year === today().slice(0, 4) ? today() : `${year}-12-31`, search: query, page: String(pageOverride), pageSize: String(PAGE_SIZE), transactionMode: 'debt', partner: debtPartner }, force, bypassClientCache);
+      if (!currentRead(readToken)) return;
       setDebtTransactions(next);
       setTxPage(next.page || pageOverride);
       setPageMetaPayload(next);
       } else if (view === 'loans') {
-        const next = await readSurface<FundLoans>(year, 'loans', { startDate, endDate }, force, bypassClientCache);
+        const next = await readSurface<FundLoans>(year, 'loans', cashflowPeriodParams(startDate, endDate), force, bypassClientCache);
+        if (!currentRead(readToken)) return;
         setLoans(next);
         setPageMetaPayload(next);
       } else {
         const next = await readSurface<FundCatalog>(year, 'catalog', { group }, force, bypassClientCache);
+        if (!currentRead(readToken)) return;
         setCatalog(next);
         setPageMetaPayload(next);
       }
-      report('Dữ liệu Thu chi đã được cập nhật.');
+      finishRead(readToken);
+      showToast('Dữ liệu Thu chi đã được cập nhật.', 'success');
     } catch (loadError) {
-      report(loadError instanceof Error ? loadError.message : String(loadError), true);
+      finishRead(readToken, loadError);
+      if (currentRead(readToken)) showToast('Không tải được dữ liệu Thu chi. Vui lòng thử lại.', 'error');
     } finally {
-      setBusy(false);
+      finishReadLoading(readToken);
     }
   };
   useEffect(() => { refreshAfterJobRef.current = () => refresh(tab, false, true); });
   useVisibleRevalidation(async () => {
     if (busy || drawer || deletingTransaction || deletingCatalogRow) return;
     const target = visibleQueryRef.current;
+    if (readFailure?.scope === 'range') {
+      await loadSharedRangeRef.current({ start: target.startDate, end: target.endDate }, false, true);
+      return;
+    }
+    const readToken = beginRead(target.tab, target);
     const isCurrent = () => {
       const current = visibleQueryRef.current;
-      return current.tab === target.tab && current.startDate === target.startDate && current.endDate === target.endDate && current.group === target.group;
+      return current.tab === target.tab && currentRead(readToken);
     };
+    try {
     if (target.tab === 'overview') {
-      const next = await readSurface<FundOverview>(year, 'overview', { startDate: target.startDate, endDate: target.endDate }, false, true);
+      const next = await readSurface<FundOverview>(target.year, 'overview', cashflowPeriodParams(target.startDate, target.endDate), false, true);
       if (!isCurrent()) return;
       setOverview(next);
       setPageMetaPayload(next);
     } else if (target.tab === 'transactions') {
-      const next = await readSurface<FundTransactions>(year, 'transactions', { startDate: target.startDate, endDate: target.endDate, search: query, page: String(txPage), pageSize: String(PAGE_SIZE) }, false, true);
+      const next = await readSurface<FundTransactions>(target.year, 'transactions', { ...cashflowPeriodParams(target.startDate, target.endDate), search: target.search, page: String(target.page), pageSize: String(PAGE_SIZE) }, false, true);
       if (!isCurrent()) return;
       setTransactions(next);
       setPageMetaPayload(next);
     } else if (target.tab === 'debts') {
-      const next = await readSurface<FundTransactions>(year, 'transactions', { startDate: `${year}-01-01`, endDate: year === today().slice(0, 4) ? today() : `${year}-12-31`, search: query, page: String(txPage), pageSize: String(PAGE_SIZE), transactionMode: 'debt', partner: debtPartner }, false, true);
+      const next = await readSurface<FundTransactions>(target.year, 'transactions', { startDate: `${target.year}-01-01`, endDate: target.year === today().slice(0, 4) ? today() : `${target.year}-12-31`, search: target.search, page: String(target.page), pageSize: String(PAGE_SIZE), transactionMode: 'debt', partner: target.partner }, false, true);
       if (!isCurrent()) return;
       setDebtTransactions(next);
       setPageMetaPayload(next);
     } else if (target.tab === 'loans') {
-      const next = await readSurface<FundLoans>(year, 'loans', { startDate: target.startDate, endDate: target.endDate }, false, true);
+      const next = await readSurface<FundLoans>(target.year, 'loans', cashflowPeriodParams(target.startDate, target.endDate), false, true);
       if (!isCurrent()) return;
       setLoans(next);
       setPageMetaPayload(next);
     } else {
-      const next = await readSurface<FundCatalog>(year, 'catalog', { group: target.group }, false, true);
+      const next = await readSurface<FundCatalog>(target.year, 'catalog', { group: target.group }, false, true);
       if (!isCurrent()) return;
       setCatalog(next);
       setPageMetaPayload(next);
+    }
+    finishRead(readToken);
+    } catch (loadError) {
+      if (isCurrent()) finishRead(readToken, loadError);
+    } finally {
+      readStatus.end(readToken);
+      setReadFailures(readStatus.list());
     }
   }, !busy);
   const switchTab = (value: CashflowTab) => {
     setTab(value);
     setTxPage(1);
-    if (value === 'catalog' && canWrite && !(catalog.rows || []).length) void refresh(value);
-    if (value === 'debts' && !(debtTransactions.transactions || []).length) void refresh(value, false, false, 1);
   };
-  const loadSharedRange = async (range: { start: string; end: string }, force = false, cacheMonth = '') => {
+  useEffect(() => {
+    if (tab !== 'catalog' || !canWrite || (catalog.rows || []).length) return;
+    const timer = window.setTimeout(() => { void refresh(tab); }, 0);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
+  const loadSharedRange = async (range: { start: string; end: string }, force = false, background = false) => {
     const requestVersion = ++sharedRangeRequestRef.current;
-    setBusy(true);
-    setMessage('Đang áp dụng bộ lọc Quỹ…');
-    setError(false);
-    showToast('Đang áp dụng bộ lọc Quỹ…', 'loading');
+    const readToken = beginRead('range', { startDate: range.start, endDate: range.end });
+    if (!background) {
+      startReadLoading(readToken);
+      showToast('Đang áp dụng bộ lọc Quỹ…', 'loading');
+    }
     try {
-      const params: Record<string, string> = cacheMonth ? { month: cacheMonth } : { startDate: range.start, endDate: range.end };
-      const rangePayload = await readSurface<FundRangePayload>(year, 'range', params, force);
-      if (requestVersion !== sharedRangeRequestRef.current) return;
+      const params = cashflowPeriodParams(range.start, range.end);
+      params.search = query;
+      params.page = String(background ? txPage : 1);
+      params.pageSize = String(PAGE_SIZE);
+      const rangePayload = await readSurface<FundRangePayload>(year, 'range', params, force, background);
+      if (requestVersion !== sharedRangeRequestRef.current || !currentRead(readToken)) return;
       const { overview: nextOverview, transactions: nextTransactions, loans: nextLoans } = rangePayload;
       setOverview(nextOverview);
       setTransactions(nextTransactions);
       setLoans(nextLoans);
-      setPageMetaPayload(nextOverview);
-      setTxPage(1);
-      setLoanPage(1);
-      setLoanSummaryPage(1);
+      if (['overview', 'transactions', 'loans'].includes(visibleQueryRef.current.tab)) setPageMetaPayload(nextOverview);
+      setTxPage(nextTransactions.page || (background ? txPage : 1));
+      if (!background) {
+        setLoanPage(1);
+        setLoanSummaryPage(1);
+      }
       appliedRangeRef.current = `${range.start}|${range.end}`;
-      report('Đã áp dụng bộ lọc cho Tổng quan, Danh sách thu chi và Khoản vay.');
+      const coveredInput = { ...readInput, startDate: range.start, endDate: range.end, page: nextTransactions.page || (background ? txPage : 1) };
+      finishRead(readToken, undefined, (['overview', 'transactions', 'loans'] as const).map((scope) => ({ scope, identity: cashflowReadIdentity(scope, coveredInput) })));
+      if (!background) showToast('Đã áp dụng bộ lọc cho Tổng quan, Danh sách thu chi và Khoản vay.', 'success');
     } catch (loadError) {
       if (requestVersion !== sharedRangeRequestRef.current) return;
-      report(loadError instanceof Error ? loadError.message : String(loadError), true);
+      finishRead(readToken, loadError);
+      if (!background && currentRead(readToken)) showToast('Không áp dụng được bộ lọc Quỹ. Vui lòng thử lại.', 'error');
     } finally {
-      if (requestVersion === sharedRangeRequestRef.current) setBusy(false);
+      if (!background) finishReadLoading(readToken);
+      else {
+        readStatus.end(readToken);
+        setReadFailures(readStatus.list());
+      }
     }
   };
   useEffect(() => { loadSharedRangeRef.current = loadSharedRange; });
   const loadTransactionPage = async (view: 'transactions' | 'debts', requestedPage: number, requestedSearch: string, requestedPartner: string) => {
     const requestVersion = ++transactionPageRequestRef.current;
-    setBusy(true);
-    setError(false);
+    const readToken = beginRead(view, { page: requestedPage, search: requestedSearch, partner: requestedPartner });
+    startReadLoading(readToken);
     try {
       const params: Record<string, string> = view === 'debts'
         ? { startDate: `${year}-01-01`, endDate: year === today().slice(0, 4) ? today() : `${year}-12-31`, transactionMode: 'debt', partner: requestedPartner }
-        : (period === 'thisMonth' || period === 'lastMonth') && transactions.selectedMonth
-          ? { month: transactions.selectedMonth }
-          : { startDate, endDate };
+        : cashflowPeriodParams(startDate, endDate);
       params.search = requestedSearch;
       params.page = String(requestedPage);
       params.pageSize = String(PAGE_SIZE);
       const next = await readSurface<FundTransactions>(year, 'transactions', params, false, true);
-      if (requestVersion !== transactionPageRequestRef.current) return;
+      if (requestVersion !== transactionPageRequestRef.current || !currentRead(readToken)) return;
       const current = view === 'debts' ? debtTransactions : transactions;
       if (requestedPage > 1 && current.cacheVersion && next.cacheVersion && current.cacheVersion !== next.cacheVersion) {
         report('Dữ liệu Thu chi vừa được cập nhật; đã quay lại trang đầu để giữ thứ tự chính xác.');
+        setTxPage(1);
         void loadTransactionPageRef.current(view, 1, requestedSearch, requestedPartner);
         return;
       }
@@ -619,15 +708,18 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
       else setTransactions(next);
       setTxPage(next.page || requestedPage);
       setPageMetaPayload(next);
+      finishRead(readToken);
     } catch (loadError) {
       if (requestVersion !== transactionPageRequestRef.current) return;
-      report(loadError instanceof Error ? loadError.message : String(loadError), true);
+      finishRead(readToken, loadError);
     } finally {
-      if (requestVersion === transactionPageRequestRef.current) setBusy(false);
+      finishReadLoading(readToken);
     }
   };
   useEffect(() => { loadTransactionPageRef.current = loadTransactionPage; });
   useEffect(() => {
+    const enteringTab = transactionFilterViewRef.current !== tab;
+    transactionFilterViewRef.current = tab;
     if (!transactionFilterMountedRef.current) {
       transactionFilterMountedRef.current = true;
       return;
@@ -635,7 +727,7 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
     if (tab !== 'transactions' && tab !== 'debts') return;
     const timer = window.setTimeout(() => {
       void loadTransactionPageRef.current(tab, 1, query, tab === 'debts' ? debtPartner : '');
-    }, CUSTOM_RANGE_DEBOUNCE_MS);
+    }, enteringTab ? 0 : CUSTOM_RANGE_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [debtPartner, query, tab]);
   useEffect(() => {
@@ -660,10 +752,9 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
           }
         : rangeFor(value);
     const range = clampRangeToYear(rawRange, year);
-    const cacheMonth = value === 'thisMonth' || value === 'lastMonth' ? range.start.slice(0, 7) : '';
     setStartDate(range.start);
     setEndDate(range.end);
-    void loadSharedRange(range, false, cacheMonth);
+    void loadSharedRange(range);
   };
   const changeCustomStartDate = (value: string) => {
     setStartDate(value);
@@ -1138,15 +1229,50 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
   };
 
   const visibleTabs = [...TABS.filter(([value]) => value !== 'catalog'), ...(canWrite ? [['catalog', 'Danh mục']] : [])] as Array<[CashflowTab, string]>;
+  const fundTabsScrollerRef = useRef<HTMLElement | null>(null);
+  const fundTabsScroll = useHorizontalScrollAffordance(fundTabsScrollerRef, tab);
+  const fundTabRefs = useRef<Partial<Record<CashflowTab, HTMLButtonElement | null>>>({});
+  const moveFundTab = (event: React.KeyboardEvent<HTMLButtonElement>, current: CashflowTab) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = visibleTabs.findIndex(([value]) => value === current);
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? visibleTabs.length - 1
+        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + visibleTabs.length) % visibleTabs.length;
+    const next = visibleTabs[nextIndex]?.[0];
+    if (!next) return;
+    switchTab(next);
+    window.requestAnimationFrame(() => fundTabRefs.current[next]?.focus());
+  };
   return (
     <section id="cashflowView" className="view active cashflow-c2" data-next-cashflow="true" aria-label="Thu chi">
       <button type="button" data-shell-refresh hidden onClick={() => void refresh(tab, false, true)}>
         Làm mới
       </button>
       {jobs.length ? <aside aria-label="Hàng chờ Thu chi" className="table-card"><details open={jobs.some((job) => job.status === 'failed')}><summary aria-live="polite">{jobs.filter((job) => job.status !== 'failed').length} lệnh đang xử lý · {jobs.filter((job) => job.status === 'failed').length} lệnh lỗi</summary>{jobs.map((job) => <div key={job.jobId}><strong>{FUND_COMMAND_LABELS[job.action || ''] || 'Lệnh Thu chi'}: {job.status === 'failed' ? 'Lỗi' : 'Đang xử lý'}</strong>{job.lastError || job.last_error ? <p>{requiresWriteReconciliation(job.lastError || job.last_error) ? 'Cần đối soát giao dịch đã ghi; chưa thể thử lại tự động.' : job.lastError || job.last_error}</p> : null}{job.status === 'failed' && !requiresWriteReconciliation(job.lastError || job.last_error) ? <button type="button" onClick={() => void retry(job.jobId)}>Thử lại</button> : null}</div>)}</details></aside> : null}
-      <nav id="fundTabsBar" className="sub-tabs-bar app-sticky-tabs" role="tablist" aria-label="Phân hệ Thu chi">
+      <nav
+        ref={fundTabsScrollerRef}
+        id="fundTabsBar"
+        className="sub-tabs-bar app-sticky-tabs cashflow-scroll-tabs"
+        role="tablist"
+        aria-label="Phân hệ Thu chi"
+        data-scroll-left={fundTabsScroll.left ? 'true' : undefined}
+        data-scroll-right={fundTabsScroll.right ? 'true' : undefined}
+      >
         {visibleTabs.map(([value, label]) => (
-          <button type="button" role="tab" aria-selected={tab === value} className={`sub-tab${tab === value ? ' active' : ''}`} onClick={() => switchTab(value)} key={value}>
+          <button
+            ref={(node) => { fundTabRefs.current[value] = node; }}
+            type="button"
+            role="tab"
+            aria-selected={tab === value}
+            tabIndex={tab === value ? 0 : -1}
+            className={`sub-tab${tab === value ? ' active' : ''}`}
+            onKeyDown={(event) => moveFundTab(event, value)}
+            onClick={() => switchTab(value)}
+            key={value}
+          >
             {label}
           </button>
         ))}
@@ -1156,6 +1282,8 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
           {message}
         </div>
       ) : null}
+      {readFailure ? <div className="status show err" role="alert" aria-live="assertive">{readFailure.message}</div> : null}
+      {invalidPeriod ? <div className="status show err" role="alert">Chọn đủ ngày bắt đầu và ngày kết thúc trong năm {year}.</div> : null}
       {(tab === 'transactions' || tab === 'debts') && ((tab === 'transactions' ? transactions : debtTransactions).limited || (tab === 'transactions' ? transactions : debtTransactions).incomplete) ? (
         <div className="status show warn" role="status" aria-live="polite">
           Dữ liệu cache Thu chi đang bị giới hạn. Danh sách và kết quả tìm kiếm hiện chỉ dựa trên {(tab === 'transactions' ? transactions : debtTransactions).displayedRows ?? (tab === 'transactions' ? transactions : debtTransactions).transactions?.length ?? 0} dòng đã tải; hãy làm mới để đối chiếu dữ liệu đầy đủ từ Google Sheet.
@@ -1184,7 +1312,8 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
           setEndDate={changeCustomEndDate}
         />
       ) : null}
-      {tab === 'overview' ? (
+      {['overview', 'loans'].includes(tab) && !financialReady ? <CashflowReadPlaceholder state={readView} retry={invalidPeriod ? undefined : () => void refresh(tab, false, true)} /> : null}
+      {tab === 'overview' && financialReady ? (
         <Overview
           data={overview}
           openCategory={(title, rows) => {
@@ -1194,9 +1323,9 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
           }}
         />
       ) : null}
-      {tab === 'transactions' ? <Transactions rows={txRows} total={transactionTotal} page={txPage} setPage={changeTransactionPage} canWrite={canWrite} edit={openTransactions} remove={deleteTransaction} retry={retry} /> : null}
-      {tab === 'debts' ? <Transactions rows={debtRows} total={debtTotal} page={txPage} setPage={changeTransactionPage} canWrite={canWrite} edit={openTransactions} remove={deleteTransaction} retry={retry} settle={openDebtPayment} debtMode debtSummary={debtSummary} query={query} setQuery={(value)=>{setQuery(value);setTxPage(1);}} partner={debtPartner} partners={debtPartners} setPartner={(value)=>{setDebtPartner(value);setTxPage(1);}} /> : null}
-      {tab === 'loans' ? (
+      {tab === 'transactions' ? <Transactions readState={readView} reload={invalidPeriod ? undefined : () => void refresh(tab, false, true)} rows={txRows} total={transactionTotal} page={txPage} setPage={changeTransactionPage} canWrite={canWrite} edit={openTransactions} remove={deleteTransaction} retry={retry} /> : null}
+      {tab === 'debts' ? <Transactions readState={readView} reload={() => void refresh(tab, false, true)} rows={debtRows} total={debtTotal} page={txPage} setPage={changeTransactionPage} canWrite={canWrite} edit={openTransactions} remove={deleteTransaction} retry={retry} settle={openDebtPayment} debtMode debtSummary={debtSummary} query={query} setQuery={(value)=>{setQuery(value);setTxPage(1);}} partner={debtPartner} partners={debtPartners} setPartner={(value)=>{setDebtPartner(value);setTxPage(1);}} /> : null}
+      {tab === 'loans' && financialReady ? (
         <Loans
           metrics={filteredLoanMetrics}
           rows={filteredLoans.slice((loanSummaryPage - 1) * PAGE_SIZE, loanSummaryPage * PAGE_SIZE)}
@@ -1336,43 +1465,42 @@ export function CashflowModule({ initialData, initialError = '' }: { initialData
 function SharedCashflowFilter({ year, period, startDate, endDate, query, setQuery, canAdd, add, addLabel, setPeriod, setStartDate, setEndDate }: { year: string; period: Period; startDate: string; endDate: string; query?: string; setQuery?: (value: string) => void; canAdd: boolean; add: () => void; addLabel: string; setPeriod: (value: Period) => void; setStartDate: (value: string) => void; setEndDate: (value: string) => void }) {
   const isCurrentYear = year === today().slice(0, 4);
   return (
-    <section className="panel cashflow-overview-filter-panel cashflow-shared-filter" aria-label="Bộ lọc chung của module Quỹ">
-      <div className="cashflow-filter-stack">
-        <div className="cashflow-filter-row-top">
-          <div className="cashflow-filter-row-bottom">
-            <div className="custom-date-box cashflow-date-input">
-              <span className="date-display-text">{formatDisplayDate(startDate)}</span>
-              <input
-                type="date"
-                min={`${year}-01-01`}
-                max={`${year}-12-31`}
-                aria-label="Từ ngày"
-                className="native-date-input vi-date-input"
-                value={startDate}
-                onChange={(event) => {
-                  setStartDate(event.target.value);
-                  setPeriod('custom');
-                }}
-              />
-            </div>
-            <span className="date-range-separator">→</span>
-            <div className="custom-date-box cashflow-date-input">
-              <span className="date-display-text">{formatDisplayDate(endDate)}</span>
-              <input
-                type="date"
-                min={`${year}-01-01`}
-                max={`${year}-12-31`}
-                aria-label="Đến ngày"
-                className="native-date-input vi-date-input"
-                value={endDate}
-                onChange={(event) => {
-                  setEndDate(event.target.value);
-                  setPeriod('custom');
-                }}
-              />
-            </div>
+    <section className="panel cashflow-overview-filter-panel cashflow-shared-filter" data-can-add={canAdd ? 'true' : 'false'} aria-label="Bộ lọc chung của module Quỹ">
+      <div className="cashflow-filter-stack cashflow-filter-grid">
+        <div className="cashflow-filter-row-bottom">
+          <div className="custom-date-box cashflow-date-input">
+            <span className="date-display-text">{formatDisplayDate(startDate)}</span>
+            <input
+              type="date"
+              min={`${year}-01-01`}
+              max={`${year}-12-31`}
+              aria-label="Từ ngày"
+              className="native-date-input vi-date-input"
+              value={startDate}
+              onChange={(event) => {
+                setStartDate(event.target.value);
+                setPeriod('custom');
+              }}
+            />
           </div>
-          <select aria-label="Bộ lọc nhanh thời gian" className="cashflow-quick-period-select platform-content-select" data-fixed-filter-width="true" value={period} onChange={(event) => setPeriod(event.target.value as Period)}>
+          <span className="date-range-separator">→</span>
+          <div className="custom-date-box cashflow-date-input">
+            <span className="date-display-text">{formatDisplayDate(endDate)}</span>
+            <input
+              type="date"
+              min={`${year}-01-01`}
+              max={`${year}-12-31`}
+              aria-label="Đến ngày"
+              className="native-date-input vi-date-input"
+              value={endDate}
+              onChange={(event) => {
+                setEndDate(event.target.value);
+                setPeriod('custom');
+              }}
+            />
+          </div>
+        </div>
+        <select aria-label="Bộ lọc nhanh thời gian" className="cashflow-quick-period-select platform-content-select" data-fixed-filter-width="true" value={period} onChange={(event) => setPeriod(event.target.value as Period)}>
             <option value="thisMonth" disabled={!isCurrentYear}>
               Tháng này
             </option>
@@ -1387,19 +1515,14 @@ function SharedCashflowFilter({ year, period, startDate, endDate, query, setQuer
             </option>
             <option value="recent">Năm {year}</option>
             <option value="custom">Tùy chọn</option>
-          </select>
-        </div>
-        {(query !== undefined && setQuery) || canAdd ? (
-          <div className="cashflow-filter-row-search">
-            {query !== undefined && setQuery ? <input type="search" className="cashflow-filter-search-input" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Mục, người, đối tác, nội dung…" aria-label="Tìm kiếm giao dịch thu chi" /> : <span className="cashflow-filter-action-spacer" />}
-            <span className="cashflow-filter-actions">
-              {canAdd ? (
-                <button type="button" className="primary cashflow-filter-add touch-action-btn" aria-label={addLabel} onClick={add}>
-                  ＋ Nhập mới
-                </button>
-              ) : null}
-            </span>
-          </div>
+        </select>
+        {query !== undefined && setQuery ? <input type="search" className="cashflow-filter-search-input" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Mục, người, đối tác, nội dung…" aria-label="Tìm kiếm giao dịch thu chi" /> : null}
+        {canAdd ? (
+          <span className="cashflow-filter-actions">
+            <button type="button" className="primary cashflow-filter-add touch-action-btn" aria-label={addLabel} onClick={add}>
+              ＋ Nhập mới
+            </button>
+          </span>
         ) : null}
       </div>
     </section>
@@ -1601,13 +1724,22 @@ function CategoryDrawer({ title, rows, allRows, partner, setPartner, closeReques
   );
 }
 
-function Transactions(props: { rows: FundTransaction[]; debtSummary?: FundTransactions['debtSummary']; total: number; page: number; setPage: (value: number) => void; canWrite: boolean; edit: (row: FundTransaction) => void; remove: (row: FundTransaction) => void; retry: (jobId: string) => void; settle?: (row: FundTransaction) => void; debtMode?: boolean; query?: string; setQuery?: (value: string) => void; partner?: string; partners?: string[]; setPartner?: (value: string) => void }) {
+function CashflowReadPlaceholder({ state, retry }: { state: CashflowReadView; retry?: () => void }) {
+  const failed = state === 'error';
+  return <div className="cashflow-empty" role="status" aria-live="polite" aria-busy={!failed}>
+    <p>{failed ? 'Chưa thể hiển thị số liệu. Dữ liệu chưa được xác nhận.' : 'Đang tải dữ liệu Thu chi…'}</p>
+    {failed && retry ? <button type="button" className="secondary" onClick={retry}>Thử tải lại</button> : null}
+  </div>;
+}
+
+function Transactions(props: { readState?: CashflowReadView; reload?: () => void; rows: FundTransaction[]; debtSummary?: FundTransactions['debtSummary']; total: number; page: number; setPage: (value: number) => void; canWrite: boolean; edit: (row: FundTransaction) => void; remove: (row: FundTransaction) => void; retry: (jobId: string) => void; settle?: (row: FundTransaction) => void; debtMode?: boolean; query?: string; setQuery?: (value: string) => void; partner?: string; partners?: string[]; setPartner?: (value: string) => void }) {
+  const ready = !props.readState || props.readState === 'ready' || props.readState === 'refreshing';
   const pageTotalNet = props.rows.reduce((sum, r) => sum + (r.offset ? 0 : r.type === 'Thu' ? amount(r.amount) : -amount(r.amount)), 0);
-  const pageRemainingDebt = props.rows.reduce((sum, row) => sum + Number(row.remainingDebt || 0), 0);
+  const pageRemainingDebtNet = props.rows.reduce((sum, row) => sum + (row.type === 'Thu' ? 1 : -1) * Number(row.remainingDebt || 0), 0);
   const receivable = props.debtSummary?.receivable ?? props.rows.filter((row) => row.type === 'Thu').reduce((sum, row) => sum + Number(row.remainingDebt || 0), 0);
   const payable = props.debtSummary?.payable ?? props.rows.filter((row) => row.type === 'Chi').reduce((sum, row) => sum + Number(row.remainingDebt || 0), 0);
   const netDebt = props.debtSummary?.net ?? receivable - payable;
-  const netDebtLabel = netDebt > 0 ? 'Tổng thu' : netDebt < 0 ? 'Tổng trả' : 'Cân bằng';
+  const netDebtLabel = netDebt > 0 ? 'Phải thu ròng' : netDebt < 0 ? 'Phải trả ròng' : 'Cân bằng';
   return (
     <section className="table-card">
       <div className="table-card-head cashflow-section-head">
@@ -1622,14 +1754,14 @@ function Transactions(props: { rows: FundTransaction[]; debtSummary?: FundTransa
               {(props.partners||[]).map((partner)=><option value={partner} key={partner}>{partner}</option>)}
             </select>
           </div>
-          <div className="cashflow-debt-summary" aria-label="Tổng hợp công nợ">
+          {ready ? <div className="cashflow-debt-summary" aria-label="Tổng hợp công nợ">
             <span className="cashflow-debt-receivable"><small>Phải thu:</small><strong>{money(receivable)}</strong></span>
             <span className="cashflow-debt-payable"><small>Phải trả:</small><strong>{money(payable)}</strong></span>
             <span className={`cashflow-debt-net ${netDebt > 0 ? 'cash-in' : netDebt < 0 ? 'cash-out' : 'balanced'}`}><small>{netDebtLabel}:</small><strong>{money(Math.abs(netDebt))}</strong></span>
-          </div>
+          </div> : null}
         </div>
       ) : null}
-      <div className="table-wrap fund-transactions-scroll" tabIndex={0} aria-label="Danh sách thu chi, cuộn ngang để xem đủ cột">
+      {!ready ? <CashflowReadPlaceholder state={props.readState || 'idle'} retry={props.reload} /> : <><div className="table-wrap fund-transactions-scroll" tabIndex={0} aria-label="Danh sách thu chi, cuộn ngang để xem đủ cột">
         <table className="report-table table-wide">
           <thead>
             <tr>
@@ -1708,14 +1840,14 @@ function Transactions(props: { rows: FundTransaction[]; debtSummary?: FundTransa
             <tfoot className="sticky-total-foot">
               <tr>
                 <td className="sticky-col">
-                  <strong>Tổng trang ({props.rows.length})</strong>
+                  <strong>{props.debtMode ? 'Ròng trang' : 'Thu − Chi trang'} ({props.rows.length})</strong>
                 </td>
                 <td colSpan={2}>—</td>
                 <td className={`tabular-nums ${pageTotalNet >= 0 ? 'fund-income' : 'fund-expense'}`}>
                   <strong>{money(pageTotalNet)}</strong>
                 </td>
                 <td colSpan={3}>—</td>
-                {props.debtMode ? <td className="tabular-nums fund-expense"><strong>{money(pageRemainingDebt)}</strong></td> : null}
+                {props.debtMode ? <td className={`tabular-nums ${pageRemainingDebtNet >= 0 ? 'fund-income' : 'fund-expense'}`}><strong>{money(pageRemainingDebtNet)}</strong></td> : null}
                 {props.canWrite ? <td>—</td> : null}
               </tr>
             </tfoot>
@@ -1723,11 +1855,16 @@ function Transactions(props: { rows: FundTransaction[]; debtSummary?: FundTransa
         </table>
       </div>
       <Pager page={props.page} total={props.total} setPage={props.setPage} />
+      </>}
     </section>
   );
 }
 
 function Loans(props: { metrics: FundLoans['metrics']; rows: FundLoan[]; rowsTotal: number; summaryPage: number; setSummaryPage: (value: number) => void; history: FundLoans['recentRows']; historyTotal: number; page: number; setPage: (value: number) => void; loanPartner: string; setLoanPartner: (value: string) => void; historyPartner: string; setHistoryPartner: (value: string) => void; historyType: string; setHistoryType: (value: string) => void; partners: string[]; canWrite: boolean; pay: (item: FundLoan) => void }) {
+  const summaryScrollRef = useRef<HTMLDivElement | null>(null);
+  const historyScrollRef = useRef<HTMLDivElement | null>(null);
+  const summaryScroll = useHorizontalScrollAffordance(summaryScrollRef);
+  const historyScroll = useHorizontalScrollAffordance(historyScrollRef);
   return (
     <>
       <div className="fund-kpi-grid">
@@ -1756,8 +1893,9 @@ function Loans(props: { metrics: FundLoans['metrics']; rows: FundLoan[]; rowsTot
             </select>
           </label>
         </div>
-        <div className="table-wrap" tabIndex={0}>
-          <table className="report-table table-wide">
+        <div className="cashflow-horizontal-scroll" data-scroll-left={summaryScroll.left ? 'true' : undefined} data-scroll-right={summaryScroll.right ? 'true' : undefined}>
+          <div ref={summaryScrollRef} className="table-wrap" tabIndex={0} aria-label="Bảng các khoản vay, cuộn ngang để xem đủ cột">
+            <table className="report-table table-wide">
             <thead>
               <tr>
                 <th className="sticky-col">Ngày vay</th>
@@ -1803,7 +1941,10 @@ function Loans(props: { metrics: FundLoans['metrics']; rows: FundLoan[]; rowsTot
                 </tr>
               )}
             </tbody>
-          </table>
+            </table>
+          </div>
+          <span className="cashflow-scroll-edge cashflow-scroll-edge-left" aria-hidden="true" />
+          <span className="cashflow-scroll-edge cashflow-scroll-edge-right" aria-hidden="true" />
         </div>
         <Pager page={props.summaryPage} total={props.rowsTotal} setPage={props.setSummaryPage} />
       </section>
@@ -1831,8 +1972,9 @@ function Loans(props: { metrics: FundLoans['metrics']; rows: FundLoan[]; rowsTot
             </label>
           </div>
         </div>
-        <div className="table-wrap" tabIndex={0}>
-          <table className="report-table table-wide">
+        <div className="cashflow-horizontal-scroll" data-scroll-left={historyScroll.left ? 'true' : undefined} data-scroll-right={historyScroll.right ? 'true' : undefined}>
+          <div ref={historyScrollRef} className="table-wrap" tabIndex={0} aria-label="Bảng lịch sử vay và trả, cuộn ngang để xem đủ cột">
+            <table className="report-table table-wide">
             <thead>
               <tr>
                 <th className="sticky-col">Ngày</th>
@@ -1867,7 +2009,10 @@ function Loans(props: { metrics: FundLoans['metrics']; rows: FundLoan[]; rowsTot
                 </tr>
               )}
             </tbody>
-          </table>
+            </table>
+          </div>
+          <span className="cashflow-scroll-edge cashflow-scroll-edge-left" aria-hidden="true" />
+          <span className="cashflow-scroll-edge cashflow-scroll-edge-right" aria-hidden="true" />
         </div>
         <Pager page={props.page} total={props.historyTotal} setPage={props.setPage} />
       </section>

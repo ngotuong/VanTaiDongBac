@@ -11,6 +11,7 @@ import { formatVietnameseNumberInput } from '../../lib/platform/numeric-input';
 import { useWorkbookContext } from '../platform/WorkbookContextProvider';
 import type { EntryCatalogs, EntryFormType, EntryRow, WriteJob } from '../../lib/platform/entry-types';
 import { showToast } from '../../lib/platform/toast';
+import { useEntryCatalogs } from '../platform/useEntryCatalogs';
 
 const FORMS: Record<EntryFormType, { label: string; note: string; fields: Array<[string, string, string, boolean?]> }> = {
   vanChuyen: {
@@ -90,7 +91,6 @@ const blank = (type: EntryFormType): EntryRow => Object.fromEntries(FORMS[type].
 const api = createClientApiClient();
 const FORM_TYPES = Object.keys(FORMS) as EntryFormType[];
 const CANCELED_JOB_PREFIX = 'CANCELED_BY_OPERATOR:';
-const catalogsForAllForms = (value: EntryCatalogs) => Object.fromEntries(FORM_TYPES.map((type) => [type, value])) as Record<string, EntryCatalogs>;
 const isActiveEntryJob = (job: WriteJob) => ['pending', 'processing', 'failed'].includes(job.status) && !String(job.lastError || '').startsWith(CANCELED_JOB_PREFIX);
 const isWorkbookJob = (job: WriteJob, year: string, activeYear: string) => job.payload?.year ? job.payload.year === year : year === activeYear;
 const jobFormLabel = (job: WriteJob) => {
@@ -120,16 +120,14 @@ function normalizeJob(value: unknown): WriteJob {
 
 
 export function EntryModule({ initialCatalogs, initialError = '', initialForm = 'vanChuyen', onClose, onSubmitted, onDirtyChange }: { initialCatalogs: EntryCatalogs; initialError?: string; initialForm?: EntryFormType; onClose?: () => void; onSubmitted?: (jobId: string) => void; onDirtyChange?: (dirty: boolean) => void }) {
-  const hasInitialCatalogs = Object.keys(initialCatalogs).length > 0;
   const context = useWorkbookContext();
   const [writeApi] = useState(() => createRetrySafeWriteClient(api, undefined, { userId: context.user.id, year: context.workbook.year }));
   const [form, setForm] = useState<EntryFormType>(initialForm);
-  const [catalogs, setCatalogs] = useState<Record<string, EntryCatalogs>>(hasInitialCatalogs ? catalogsForAllForms(initialCatalogs) : {});
-  const initialCatalogsRequested = useRef(Object.keys(initialCatalogs).length > 0);
+  const canWrite = !context.workbook.readOnly && (context.user.role === 'admin' || context.user.role === 'operator');
+  const { catalogs: currentCatalogs, loading: catalogLoading, error: catalogError } = useEntryCatalogs(initialCatalogs, context.workbook.year, canWrite);
   const [rows, setRows] = useState<EntryRow[]>([blank(initialForm)]);
   const [jobs, setJobs] = useState<WriteJob[]>([]);
   const [busy, setBusy] = useState(false);
-  const [catalogLoading, setCatalogLoading] = useState(!hasInitialCatalogs);
   const [message, setMessage] = useState(initialError);
   const [error, setError] = useState(Boolean(initialError));
   const formTabsRef = useRef<HTMLElement | null>(null);
@@ -138,34 +136,13 @@ export function EntryModule({ initialCatalogs, initialError = '', initialForm = 
     setError(isError);
     showToast(text, isError ? 'error' : 'success');
   };
-  const currentCatalogs = catalogs[form] || {};
   const config = FORMS[form];
-  const canWrite = !context.workbook.readOnly && (context.user.role === 'admin' || context.user.role === 'operator');
+  const statusMessage = catalogError || message;
+  const statusError = Boolean(catalogError) || error;
   useEffect(() => {
-    if (!canWrite || initialCatalogsRequested.current) return;
-    initialCatalogsRequested.current = true;
-    let active = true;
-    setCatalogLoading(true);
-    api
-      .get<EntryCatalogs & { catalogs?: EntryCatalogs }>('getCatalogs', { params: { formType: '', year: context.workbook.year } })
-      .then((res) => {
-        if (active) setCatalogs(catalogsForAllForms(res.catalogs || res));
-      })
-      .catch((loadError) => {
-        if (active) {
-          const text = loadError instanceof Error ? loadError.message : String(loadError);
-          setMessage(text);
-          setError(true);
-          showToast(text, 'error');
-        }
-      })
-      .finally(() => {
-        if (active) setCatalogLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [canWrite, context.workbook.year]);
+    if (!catalogError) return;
+    showToast(catalogError, 'error');
+  }, [catalogError]);
   useEffect(() => {
     publishDataSourceMeta(initialCatalogs);
   }, [initialCatalogs]);
@@ -288,9 +265,9 @@ export function EntryModule({ initialCatalogs, initialError = '', initialForm = 
             </div>
           </div>
         </div>
-        {message || catalogLoading ? (
-          <div className={`status show ${error ? 'err' : message ? 'ok' : 'warn'}`} role={error ? 'alert' : 'status'} aria-live="polite">
-            {message || 'Đang tải danh mục từ bộ nhớ đệm…'}
+        {statusMessage || catalogLoading ? (
+          <div className={`status show ${statusError ? 'err' : statusMessage ? 'ok' : 'warn'}`} role={statusError ? 'alert' : 'status'} aria-live="polite">
+            {statusMessage || 'Đang tải danh mục từ bộ nhớ đệm…'}
           </div>
         ) : null}
         <div className="panel-body entry-rows" id="rows" aria-busy={catalogLoading}>

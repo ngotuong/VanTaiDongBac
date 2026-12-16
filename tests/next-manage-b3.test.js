@@ -34,8 +34,9 @@ test('Manage exposes salary balances but protects every formula and system colum
 
 test('C3 Manage ports C2 tabs filters stats pagination and RBAC write lifecycle',()=>{
   const module=read('next-shell/components/manage/ManageReadOnlyModule.tsx');
-  assert.match(module,/const PAGE_SIZE=20/); assert.match(module,/row\.rowIndex/); assert.match(module,/id="manageView"/); assert.match(module,/id="manageTabsBar"/); assert.match(module,/manage-horizontal-table/);
-  assert.match(module,/className="view active manage-c2"/); assert.match(module,/'getCatalogs'/);
+  assert.match(module,/const PAGE_SIZE=TABLE_PAGE_SIZE/); assert.match(module,/row\.rowIndex/); assert.match(module,/id="manageView"/); assert.match(module,/id="manageTabsBar"/); assert.match(module,/manage-horizontal-table/);
+  assert.match(module,/className="view active manage-c2"/); assert.match(module,/useEntryCatalogs\(initialCatalogs, year/);
+  assert.match(read('next-shell/components/platform/useEntryCatalogs.ts'),/'getCatalogs'/);
   for(const label of ['Hôm nay','7 ngày','Tháng này','Tháng trước','Tùy chọn','Nguồn dầu','Nguồn chi','Tổng lít','Tổng chuyến','Tổng tiền']) assert.match(module,new RegExp(label));
   for(const action of ['saveSheetRow','deleteSheetRow','processWriteJobs']) assert.match(module,new RegExp(`'${action}'`));
   assert.match(module,/context\.user\.role!==['"]shareholder['"]/); assert.match(module,/previousRowData/); assert.match(module,/formulaColumn/);

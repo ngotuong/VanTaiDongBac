@@ -32,7 +32,8 @@ function harness() {
           { cacheKey: '__dashboard_latest__', publishedAt: new Date(now).toISOString() }
         ] };
     },
-    syncCatalog: (sheet) => publish(sheet), syncStartup: () => publish('startup'), catalogForms: [] };
+    syncCatalog: (sheet) => publish(sheet), syncCatalogOptions: (form) => publish('options:' + (form || 'all')),
+    syncStartup: () => publish('startup'), catalogForms: [] };
   return { ...sandbox, props, context, queue, worker, published, logs, advance: (ms) => { now += ms; }, now: () => now,
     tick: () => { const c = queue.claimDue(context); return c.due ? sandbox.TransportRefreshWorker.run(c.item, worker) : null; },
     finish: () => { let result; for (let i = 0; i < 80; i++) { result = queue.claimDue(context); if (!result.due) break;
@@ -340,6 +341,7 @@ function timer(primaryCost = 4000) {
     LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
     Utilities: { formatDate: () => '2026-10', getUuid: () => 'tick' }, CacheService: { getScriptCache: () => ({}) },
     ManageSyncService: { syncManageDataBundle: () => record('transport') },
+    FundOverviewSnapshotService: { load: () => ({ loans: [] }) },
     FundSyncService: { syncFundLoanOverview: () => record('fund') }, SupabaseSyncStatusRepository: { upsert() {} } });
   for (const file of ['ManualReportRefreshQueueService.gs', 'TransportRefreshWorker.gs', 'TransportSourceProbeService.gs', 'SupabaseService.gs']) vm.runInContext(read(file), s);
   const ctx = { ...properties, withLock: (fn) => fn(), nowMillis: () => now, nowISOString: () => new Date(now).toISOString(), normalizeYearMonthKey: String };
@@ -351,7 +353,9 @@ function timer(primaryCost = 4000) {
     if (!item.due) {
       now += 15001;
       const claimed = s.ManualReportRefreshQueueService.claimDue({ ...ctx, propertyKey: key });
-      s.ManualReportRefreshQueueService.saveProgress({ ...claimed.item, planVersion: module === 'transport' ? 4 : 3,
+      // Seed the current plan versions (Transport 5, Fund 8 since 463) so the
+      // checkpoint resumes as written instead of being re-planned.
+      s.ManualReportRefreshQueueService.saveProgress({ ...claimed.item, planVersion: module === 'transport' ? 5 : 8,
         tasks: Array.from({ length: 40 }, () => task) }, { ...ctx, propertyKey: key }, 0);
     }
   }
@@ -400,30 +404,8 @@ test('claim/lock latency consumes the absolute deadline and yields the newly cla
   const result = h.tick(); assert.equal(result.ok, true); assert.equal(h.published.length, 1);
   const next = h.queue.claimDue(h.context);
   assert.equal(next.due, true, 'a claim taken after the deadline must not strand an active seven-minute lease');
-  // Month table publishes first; the claimed cursor resumes at recent_500.
+  // Month table publishes first (464); the claimed cursor resumes at recent_500.
   assert.deepEqual(plain(next.item.tasks[0]), ['manage', 'NL_Dau']);
-});
-
-test('a changed Transport input publishes its current-month table before the unfiltered recent_500 list', () => {
-  const h = harness(); h.queue.enqueue({ sheets: ['NL_VanChuyen'], full: true }, h.context); h.advance(15001);
-  h.finish();
-  const keys = h.published.map((p) => p.key);
-  const month = keys.indexOf('NL_VanChuyen:2026-10'); const recent = keys.indexOf('NL_VanChuyen:recent');
-  assert.ok(month >= 0 && recent > month, keys.join(','));
-  // Probe path: a changed manage sheet inserts its month table ahead of recent_500 too.
-  const probe = h.TransportSourceProbeService; const item = { inputHashes: {}, changedSheets: [], fastManagedSheets: [], priorityMonths: [] };
-  const run = probe.run(['probeInput', 'NL_Dau', 'manage', 'NL_Dau'], item, { readHash: () => 'new', getProperty: () => 'old', currentMonth: '2026-10', cachePresent: () => true });
-  assert.deepEqual(plain(run.added), [['manageMonth', 'NL_Dau', '2026-10'], ['manage', 'NL_Dau']]);
-});
-
-test('the probe checks the edited sheet before other manage sheets, keeping all of them', () => {
-  const h = harness(); const probe = h.TransportSourceProbeService;
-  const sources = ['NL_VanChuyen', 'NL_TaiXe', 'NL_Dau'].map((sheet) => ({ sheet, kind: 'manage' })).concat([{ sheet: 'DM_Xe', kind: 'catalog' }]);
-  const tasks = plain(probe.tasks({ sheets: ['NL_TaiXe'], months: [], priorityMonths: [] }, sources));
-  const probes = tasks.filter((t) => t[0] === 'probeInput').map((t) => t[1]);
-  assert.deepEqual(probes, ['NL_TaiXe', 'NL_VanChuyen', 'NL_Dau', 'DM_Xe']);
-  const none = plain(probe.tasks({ sheets: [], months: [], priorityMonths: [] }, sources)).filter((t) => t[0] === 'probeInput').map((t) => t[1]);
-  assert.deepEqual(none, ['NL_VanChuyen', 'NL_TaiXe', 'NL_Dau', 'DM_Xe'], 'no edited sheet keeps the configured order');
 });
 
 test('a narrow one-month scope does not retry forever after its priority report was already published', () => {
@@ -477,4 +459,26 @@ test('an existing404 history cursor upgrades to priority catalog and affected Se
   const h=harness();h.queue.enqueue({full:true,sheets:['NL_VanChuyen'],catalogs:['DM_CheDoLuong'],months:['2026-09'],source:'poll:report-outputs'},h.context);h.advance(15001);
   const item=h.queue.claimDue(h.context).item;h.queue.saveProgress({...item,planVersion:2,background:true,months:['2026-05','2026-09','2026-10'],tasks:[['manageMonth','NL_VanChuyen','2026-08'],['catalog','DM_CheDoLuong']]},h.context,0);
   h.tick();assert.equal(h.published[0].key,'DM_CheDoLuong');assert.ok(h.published.some(r=>r.key==='report:2026-09'));h.finish();assert.ok(h.published.some(r=>r.key==='NL_VanChuyen:2026-05'));
+});
+
+test('a changed Transport input publishes its current-month table before the unfiltered recent_500 list', () => {
+  const h = harness(); h.queue.enqueue({ sheets: ['NL_VanChuyen'], full: true }, h.context); h.advance(15001);
+  h.finish();
+  const keys = h.published.map((p) => p.key);
+  const month = keys.indexOf('NL_VanChuyen:2026-10'); const recent = keys.indexOf('NL_VanChuyen:recent');
+  assert.ok(month >= 0 && recent > month, keys.join(','));
+  // Probe path: a changed manage sheet inserts its month table ahead of recent_500 too.
+  const probe = h.TransportSourceProbeService; const item = { inputHashes: {}, changedSheets: [], fastManagedSheets: [], priorityMonths: [] };
+  const run = probe.run(['probeInput', 'NL_Dau', 'manage', 'NL_Dau'], item, { readHash: () => 'new', getProperty: () => 'old', currentMonth: '2026-10', cachePresent: () => true });
+  assert.deepEqual(plain(run.added), [['manageMonth', 'NL_Dau', '2026-10'], ['manage', 'NL_Dau']]);
+});
+
+test('the probe checks the edited sheet before other manage sheets, keeping all of them', () => {
+  const h = harness(); const probe = h.TransportSourceProbeService;
+  const sources = ['NL_VanChuyen', 'NL_TaiXe', 'NL_Dau'].map((sheet) => ({ sheet, kind: 'manage' })).concat([{ sheet: 'DM_Xe', kind: 'catalog' }]);
+  const tasks = plain(probe.tasks({ sheets: ['NL_TaiXe'], months: [], priorityMonths: [] }, sources));
+  const probes = tasks.filter((t) => t[0] === 'probeInput').map((t) => t[1]);
+  assert.deepEqual(probes, ['NL_TaiXe', 'NL_VanChuyen', 'NL_Dau', 'DM_Xe']);
+  const none = plain(probe.tasks({ sheets: [], months: [], priorityMonths: [] }, sources)).filter((t) => t[0] === 'probeInput').map((t) => t[1]);
+  assert.deepEqual(none, ['NL_VanChuyen', 'NL_TaiXe', 'NL_Dau', 'DM_Xe'], 'no edited sheet keeps the configured order');
 });

@@ -152,5 +152,6 @@ test('foreground reconciler remains separate from the legacy minute publisher', 
   const tick = source.slice(tickStart, tickEnd);
   assert.doesNotMatch(tick, /ForegroundDispatcher|reconcileSyncGenerationShadow/);
   assert.match(source, /function reconcileSyncGenerationShadow\(\)[\s\S]*SyncGenerationForegroundDispatcher\.reconcile/);
-  assert.match(read('RuntimeBuild.gs'), /payroll-inheritance-explanation-20261114-v1/);
+  // Stamp of the RuntimeBuild deployed since Production 460 (sync2 P2).
+  assert.match(read('RuntimeBuild.gs'), /sync2-producer-dispatch-459-p2-v1/);
 });

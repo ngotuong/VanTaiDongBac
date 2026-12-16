@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 
-function harness({ full = true, months = [], failDiscovery = false, onSleep = null } = {}) {
+function harness({ full = true, months = [], failDiscovery = false, onSleep = null, lockBusy = 0 } = {}) {
   let now = 1000000;
   const props = new Map(); const scratch = new Map(); const calls = []; let failStage = ''; let slow = false;
   class ClockDate extends Date { constructor(...args) { super(...(args.length ? args : [now])); } }
@@ -27,7 +27,7 @@ function harness({ full = true, months = [], failDiscovery = false, onSleep = nu
   const sandbox = vm.createContext({ Date: ClockDate, console: { log() {} }, normalizeCleanValue_: (s) => String(s ?? '').trim(),
     APP_CONFIG: { spreadsheetId: 'isolated', year: '2026' },
     PropertiesService: { getScriptProperties: () => context },
-    LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
+    LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => (lockBusy-- > 0 ? false : true), releaseLock() {} }) },
     Utilities: { ...(onSleep ? { sleep: (ms) => { now += ms; onSleep(ms, props); } } : {}), formatDate: () => '2026-10', getUuid: () => crypto.randomUUID(), DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (_algo, value) => Array.from(crypto.createHash('sha256').update(value).digest()) },
     CacheService: { getScriptCache: () => ({ getAll: (keys) => Object.fromEntries(keys.filter((key) => scratch.has(key)).map((key) => [key, scratch.get(key)])), putAll: (values) => Object.entries(values).forEach(([k, v]) => scratch.set(k, v)) }) },
     SupabaseSyncStatusRepository: { upsert() {} }, FundSyncService: fundSync,
@@ -160,4 +160,17 @@ test('a tick gives up after the bounded wait when the previous tick never releas
   assert.equal(result.skipped, true); assert.match(result.reason, /still running/);
   assert.ok(waited > 0 && waited <= 35000, String(waited));
   assert.equal(h.calls.length, 0);
+});
+
+test('a tick waits while the shadow reconciler holds the script lock instead of skipping as busy', () => {
+  const h = harness({ onSleep: () => {}, lockBusy: 2 });
+  const result = h.tick();
+  assert.notEqual(result.skipped, true, String(result.reason));
+  assert.equal(result.step, 'fundPending');
+});
+
+test('without a sleep primitive a busy start lock still skips immediately', () => {
+  const h = harness({ lockBusy: 1 });
+  const result = h.tick();
+  assert.equal(result.skipped, true); assert.match(result.reason, /busy/);
 });

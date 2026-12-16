@@ -257,7 +257,12 @@ var SupabaseService = (function () {
       while (!leaseToken) {
         var previousRunning = false;
         var startLock = LockService.getScriptLock();
-        if (!startLock.tryLock(1000)) {
+        // The shadow reconciler (minute :22) can hold the script lock for
+        // ~13 s and used to make the :33 tick skip as "busy". Wait within the
+        // same bounded window instead of giving up after 1 s.
+        var lockWaitMs = canWait ? Math.max(1000, Math.min(10000, waitUntil - new Date().getTime())) : 1000;
+        if (!startLock.tryLock(lockWaitMs)) {
+          if (canWait && new Date().getTime() + REALTIME_TICK_PREVIOUS_POLL_MS <= waitUntil) continue;
           return { ok: true, mode: 'tick', skipped: true, reason: 'Realtime start guard is busy.' };
         }
         try {

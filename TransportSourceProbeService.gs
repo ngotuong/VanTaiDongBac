@@ -65,7 +65,14 @@ var TransportSourceProbeService = (function () {
     var fastPair = item.priority === true && item.full !== true && item.refreshDashboard === true &&
       (item.sheets || []).length > 0 && priorityMonths.length > 0
       ? [['publishGeneration', priorityMonths[0]]] : [];
-    return fastPair.concat(sources.filter(function (source) { return source.kind === 'manage'; }).map(probe))
+    // Probe the sheets the user actually edited first, so their own month
+    // table publishes before formula-dependent sheets that also changed
+    // (Production 16/12: an NL_TaiXe burst waited behind NL_VanChuyen).
+    var edited = item.sheets || [];
+    var manageSources = sources.filter(function (source) { return source.kind === 'manage'; });
+    manageSources = manageSources.filter(function (source) { return edited.indexOf(source.sheet) >= 0; })
+      .concat(manageSources.filter(function (source) { return edited.indexOf(source.sheet) < 0; }));
+    return fastPair.concat(manageSources.map(probe))
       .concat([['publishPriorityTransport']])
       .concat(sources.filter(function (source) { return source.kind !== 'manage'; }).map(probe))
       .concat([['planInputs']]);

@@ -416,6 +416,16 @@ test('a changed Transport input publishes its current-month table before the unf
   assert.deepEqual(plain(run.added), [['manageMonth', 'NL_Dau', '2026-10'], ['manage', 'NL_Dau']]);
 });
 
+test('the probe checks the edited sheet before other manage sheets, keeping all of them', () => {
+  const h = harness(); const probe = h.TransportSourceProbeService;
+  const sources = ['NL_VanChuyen', 'NL_TaiXe', 'NL_Dau'].map((sheet) => ({ sheet, kind: 'manage' })).concat([{ sheet: 'DM_Xe', kind: 'catalog' }]);
+  const tasks = plain(probe.tasks({ sheets: ['NL_TaiXe'], months: [], priorityMonths: [] }, sources));
+  const probes = tasks.filter((t) => t[0] === 'probeInput').map((t) => t[1]);
+  assert.deepEqual(probes, ['NL_TaiXe', 'NL_VanChuyen', 'NL_Dau', 'DM_Xe']);
+  const none = plain(probe.tasks({ sheets: [], months: [], priorityMonths: [] }, sources)).filter((t) => t[0] === 'probeInput').map((t) => t[1]);
+  assert.deepEqual(none, ['NL_VanChuyen', 'NL_TaiXe', 'NL_Dau', 'DM_Xe'], 'no edited sheet keeps the configured order');
+});
+
 test('a narrow one-month scope does not retry forever after its priority report was already published', () => {
   const h = harness(); h.worker.manageMonths = () => ['2026-10'];
   h.queue.enqueue({ months: ['2026-10'], sheets: ['NL_Dau'], includeAll: false, source: 'poll:fuel' }, h.context); h.advance(15001);

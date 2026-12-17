@@ -463,8 +463,24 @@ var SupabaseService = (function () {
     var fundPriority = !!(fundPending && fundPending.priority === true);
     if (transportPriority && !fundPriority) return 'transport';
     if (fundPriority && !transportPriority) return 'fund';
-    if (transportPriority && fundPriority) return configuredPreference === 'fund' ? 'fund' : 'transport';
+    if (transportPriority && fundPriority) {
+      // The screen the user just edited goes first. A direct edit signal
+      // outranks work that only came from a poll or a downstream refresh.
+      // (Production 17/12: an NL_TaiXe edit waited ~24 s behind a Fund poll.)
+      var transportEdit = hasDirectEditSource_(transportPending);
+      var fundEdit = hasDirectEditSource_(fundPending);
+      if (transportEdit && !fundEdit) return 'transport';
+      if (fundEdit && !transportEdit) return 'fund';
+      return configuredPreference === 'fund' ? 'fund' : 'transport';
+    }
     return '';
+  }
+
+  function hasDirectEditSource_(pending) {
+    return ((pending && pending.sources) || []).some(function (source) {
+      var value = String(source || '');
+      return /^(signal:|sheet:|fund-sheet:)/.test(value) && !/downstream|BACKGROUND/.test(value);
+    });
   }
 
   function pendingSnapshotClaim_(snapshot) {

@@ -143,3 +143,34 @@ test('a successful worker refresh retains a failed housekeeping result in the co
   const r = h.tick(); assert.equal(r.stage, 'manage:NL_Dau'); assert.equal(r.acknowledgement.acknowledged, true);
   assert.equal(r.ok, false); assert.equal(r.housekeeping.result.source, 'fuel');
 });
+
+function preferenceFor(transport, fund, configured) {
+  const h = harness({ sourceCost: 0 });
+  const queue = h.s.ManualReportRefreshQueueService;
+  let selectedPreference = '';
+  queue.getPending = (context) => context.propertyKey.includes('TRANSPORT_REPORT') ? transport : fund;
+  queue.claimNextDue = (_candidates, preferredKey) => { selectedPreference = preferredKey; return { due: false, claims: {} }; };
+  h.p.set('SUPABASE_REALTIME_QUEUE_PREFERENCE_2026', configured);
+  h.tick();
+  return selectedPreference;
+}
+
+test('a direct Transport edit goes before a Fund poll even when fairness prefers Fund', () => {
+  assert.equal(preferenceFor(
+    { priority: true, waitMs: 0, sources: ['sheet:NL_TaiXe:EDIT'] },
+    { priority: true, waitMs: 0, sources: ['poll:fund_transactions'] }, 'fund'), 'transport');
+});
+
+test('a direct Fund edit goes before Transport work that is only its downstream or a poll', () => {
+  assert.equal(preferenceFor(
+    { priority: true, waitMs: 0, sources: ['fund-sheet-downstream:NHAP_THUCHI:EDIT', 'poll:trips'] },
+    { priority: true, waitMs: 0, sources: ['fund-sheet:NHAP_THUCHI:EDIT'] }, 'transport'), 'fund');
+});
+
+test('when both modules hold direct edits the fairness turn still alternates', () => {
+  const both = (pref) => preferenceFor(
+    { priority: true, waitMs: 0, sources: ['signal:transport:EDIT'] },
+    { priority: true, waitMs: 0, sources: ['fund-sheet:NHAP_THUCHI:EDIT'] }, pref);
+  assert.equal(both('fund'), 'fund');
+  assert.equal(both('transport'), 'transport');
+});
